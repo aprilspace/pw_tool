@@ -122,8 +122,18 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_LA_MEAS  163      // «Замерить...» (секундомер)
 #define IDC_LA_MEMMB 164      // память окна, МБ
 #define IDC_LA_RESMB 165      // резерв ОЗУ, МБ
-#define IDC_LA_PARMAX 166     // потолок параллельной загрузки
+#define IDC_LA_DEMAND 166     // нагрузка окна при загрузке, % ядра
 #define IDC_LA_MEASMEM 167    // «Замер по окнам»
+#define IDC_LA_SEC1  180      // заголовки блоков окна «Запуск аккаунтов» (рисуются сами)
+#define IDC_LA_SEC2  181
+#define IDC_LA_SEC3  182
+#define IDC_LA_SEC4  183
+#define IDC_LA_H1    190      // серые пояснения
+#define IDC_LA_H2    191
+#define IDC_LA_H3    192
+#define IDC_LA_H4    193
+#define IDC_LA_H5    194
+#define IDC_LA_INFO  195      // итог «по ПК» под ресурсами
 #define IDC_SW_HINT  170      // окно секундомера
 #define IDC_SW_TIME  171
 #define IDC_SW_GO    172
@@ -1864,10 +1874,14 @@ static bool AutostartAdd() {
 #define MIN_DELAY_S   3          // меньше смысла нет: окна и так не стартуют мгновенно
 #define DEF_LOAD_S    45         // время загрузки одного окна до готовности, с (пока не замерено)
 #define MAX_LOAD_S    600
-// Три параметра ПК: значения по умолчанию — грубая оценка; пользователь вводит их вручную или замеряет по запущенным окнам
+// Параметры ПК: значения по умолчанию — грубая оценка; пользователь вводит их вручную или замеряет по запущенным окнам
 #define DEF_CLIENT_MB   300      // память одного окна игры, МБ
 #define DEF_RESERVE_MB  1800     // ОЗУ под систему и другие программы, МБ (по характеристикам ПК)
-#define DEF_PAR_MAX     6        // сколько окон максимум грузится сразу без замедления (потолок по диску/серверу/ЦП)
+#define DEF_DEMAND_PCT  100      // нагрузка одного грузящегося окна, % одного ядра (100 = ядро целиком), пока не замерено
+#define MIN_DEMAND_PCT  40       // ниже не верим замеру: часть времени окно ждёт диск/сеть, но ядра делят шину и кэш
+#define MAX_DEMAND_PCT  800
+#define SYS_CPU_PCT     50       // сколько процессора (% одного ядра) оставляем вашему активному окну и системе
+#define LOW_MARGIN_MB   256      // запуск следующего окна ждёт, пока свободно не меньше «память окна + это»
 #define MIN_CLIENT_MB   50
 #define MAX_CLIENT_MB   4000
 #define MAX_RESERVE_MB  32000
@@ -1886,7 +1900,7 @@ static int  g_delay    = DEF_DELAY_S;     // задержка между зап�
 static int  g_loadT    = DEF_LOAD_S;      // время загрузки одного окна до готовности, с (вручную или замером)
 static int  g_clientMb  = DEF_CLIENT_MB;  // память одного окна, МБ (вручную или замером)
 static int  g_reserveMb = DEF_RESERVE_MB; // резерв ОЗУ под систему, МБ (вручную или замером)
-static int  g_parMax    = DEF_PAR_MAX;    // потолок параллельной загрузки окон (вручную или из замера нагрузки на ЦП)
+static int  g_demand    = DEF_DEMAND_PCT; // нагрузка окна при загрузке, % ядра (вручную или замером секундомером)
 static wchar_t g_bname[MAX_ACC][LA_NAME_LEN];   // названия пачек по номеру пачки (пусто — подпись логинами)
 static unsigned char g_bhide[MAX_ACC];          // 1 — пачка не показывается в меню верхнего уровня
 static int  g_lq[MAX_ACC];             // очередь запуска: номера записей
@@ -2101,24 +2115,28 @@ static bool BatchToValue(int k, wchar_t* v, int cap) {
     return Cat(v, cap, f) && Cat(v, cap, L"|") && Cat(v, cap, g_bname[k]);
 }
 
-// ---- расчёт числа окон в пачке и задержки между запусками ----
-// Модель: грузящиеся окна делят процессор и диск. Пока одновременно грузится не больше cap окон, каждое грузится
-// за обычное время T; больше — все замедляются. Поэтому следующее окно запускаем, когда число грузящихся
-// достигает cap: задержка = T / cap. Первое окно стартует сразу и грузится быстрее остальных, а значит, им можно
-// заняться, пока грузятся другие. Если окон в пачке не больше cap, они все помещаются сразу: задержка минимальна.
-// Размер пачки ограничен памятью (DEF_CLIENT_MB на окно), чтобы не уходить в подкачку; пачки выравниваются
-// (10 аккаунтов при максимуме 8 — это 5+5, а не 8+2).
-struct Plan { int n, delay, cap, cpus; unsigned ramMb; };
+// ---- расчёт: сколько аккаунтов в пачке и какой интервал между запусками ----
+// Три РАЗНЫЕ величины (их нельзя путать):
+//  * cap — сколько окон могут одновременно ГРУЗИТЬСЯ без замедления (процессор и диск);
+//  * fit — сколько окон вообще ПОМЕЩАЕТСЯ в ОЗУ (даже не грузящихся, а просто открытых);
+//  * n   — сколько аккаунтов в пачке (окна, которые вы открываете и обрабатываете вместе).
+// Конвейер: вы работаете в одном окне, остальные в это время грузятся. Грузятся не больше cap, плюс одно ваше окно:
+// пачка = cap + 1, но не больше fit. Больше — окна только мешают друг другу и вам; меньше — вам нечем заняться,
+// пока что-то грузится. Интервал: первое окно готово через T; следующее запускаем, когда освобождается «место» в cap,
+// то есть через T / cap. Если окон в пачке не больше cap, они все грузятся без замедления: интервал минимальный.
+// Модель оценочная: момент окончания загрузки программа не определяет.
+struct Plan { int n, delay, cap, fit, cpuPct; unsigned ramMb; };
 
-// Сколько окон могут грузиться одновременно без замедления: ядра, потолок parMax, память (clientMb на окно), диск (HDD — не больше 2)
-static int ParCap(int cpus, unsigned winRamMb, int disk, int clientMb, int parMax) {
-    if (clientMb < 1) clientMb = 1;
-    if (parMax < 1) parMax = 1;
-    int c = cpus < 1 ? 1 : cpus;
-    if (c > parMax) c = parMax;
-    unsigned r = winRamMb / (unsigned)clientMb;
-    if (r < 1) r = 1;
-    if ((unsigned)c > r) c = (int)r;
+// Сколько окон грузятся одновременно без замедления. cpuPct — доступный процессор в % одного ядра (4 ядра = 400),
+// demandPct — сколько % ядра занимает одно грузящееся окно (замер секундомером), SYS_CPU_PCT оставляем вам и системе;
+// у HDD параллельно не больше 2.
+static int CpuCap(int cpuPct, int demandPct, int disk) {
+    if (demandPct < MIN_DEMAND_PCT) demandPct = MIN_DEMAND_PCT;
+    if (demandPct > MAX_DEMAND_PCT) demandPct = MAX_DEMAND_PCT;
+    int eff = cpuPct - SYS_CPU_PCT;
+    int c = eff / demandPct;                                // eff <= 0 даёт 0 или отрицательное: ниже поднимется до 1
+    if (c < 1) c = 1;
+    if (c > MAX_PAR) c = MAX_PAR;
     if (disk == 2 && c > 2) c = 2;
     return c;
 }
@@ -2153,47 +2171,67 @@ static int BalancedN(int accounts, int nmax) {
 }
 
 // byLoad = false: по характеристикам (все ядра, вся ОЗУ за вычетом резерва reserveMb). byLoad = true: по текущему состоянию
-// (свободная доля ЦП и свободная ОЗУ сейчас). loadS — время загрузки одного окна, accounts — записей в пачках,
-// clientMb — память окна, parMax — потолок параллельной загрузки.
+// (свободная доля ЦП и свободная ОЗУ сейчас). loadS — время загрузки одного окна до первого действия пользователя,
+// accounts — записей в пачках, clientMb — память окна, demandPct — нагрузка окна при загрузке.
 static void PlanLaunch(bool byLoad, int cpus, unsigned totalMb, unsigned availMb, int loadPct, int disk,
-                       int loadS, int accounts, int clientMb, int reserveMb, int parMax, Plan* o) {
+                       int loadS, int accounts, int clientMb, int reserveMb, int demandPct, Plan* o) {
+    if (cpus < 1) cpus = 1;
     unsigned ram;
-    int ec = cpus;
+    int pct = cpus * 100;
     if (byLoad) {
         if (loadPct < 0) loadPct = 0;
         if (loadPct > 100) loadPct = 100;
         ram = availMb;
-        ec = (cpus * (100 - loadPct) + 50) / 100;
-        if (ec < 1) ec = 1;
+        pct = cpus * (100 - loadPct);
     } else {
         unsigned rs = reserveMb < 0 ? 0u : (unsigned)reserveMb;
         ram = totalMb > rs ? totalMb - rs : 0;
     }
-    o->cpus = ec;
+    o->cpuPct = pct;
     o->ramMb = ram;
-    o->cap = ParCap(ec, ram, disk, clientMb, parMax);
-    o->n = BalancedN(accounts, FitCount(ram, clientMb));
+    o->cap = CpuCap(pct, demandPct, disk);
+    o->fit = FitCount(ram, clientMb);
+    int want = o->cap + 1;                                  // грузятся cap окон + то, в котором вы работаете
+    if (want > o->fit) want = o->fit;
+    o->n = BalancedN(accounts, want);
     o->delay = (o->n <= o->cap) ? MIN_DELAY_S : DelayFromT(loadS, o->cap);
 }
 
-// Резерв ОЗУ по замеру: сколько занято не окнами игры (занято всего минус память окон) плюс запас
-static int CalcReserve(unsigned totalMb, unsigned availMb, unsigned clientsMb) {
+// Резерв ОЗУ по замеру: сколько физической памяти занято не окнами игры (занято всего минус резидентная память окон)
+// плюс запас. residentMb — оценка физической памяти, занятой окнами: min(рабочий набор, выделенная) на окно.
+static int CalcReserve(unsigned totalMb, unsigned availMb, unsigned residentMb) {
     unsigned used = totalMb > availMb ? totalMb - availMb : 0;
-    unsigned r = used > clientsMb ? used - clientsMb : 0;
+    unsigned r = used > residentMb ? used - residentMb : 0;
     r += RESERVE_MARGIN_MB;
     if (r > MAX_RESERVE_MB) r = MAX_RESERVE_MB;
     return (int)r;
 }
 
-// Потолок параллельной загрузки по замеру: demandPct — сколько процентов одного ядра занимал клиент за время загрузки
-// (100 — одно ядро целиком). Окон сразу = ядра / нагрузка окна; нагрузка меньше 25% считается как 25%.
-static int ParMaxFromDemand(int cpus, int demandPct) {
-    if (cpus < 1) cpus = 1;
-    if (demandPct < 25) demandPct = 25;
-    int p = (cpus * 100 + demandPct / 2) / demandPct;
-    if (p < 1) p = 1;
-    if (p > MAX_PAR) p = MAX_PAR;
-    return p;
+// Нагрузка окна при загрузке, % одного ядра: cpu — процессорное время клиента (ядро + пользователь), wall — время от
+// создания его процесса до «Стоп», expect — то же по секундомеру (все в единицах по 100 нс). Если wall и expect заметно
+// расходятся (окно запущено не нами или раньше), замер недостоверен: -1. Итог не ниже MIN_DEMAND_PCT.
+static int DemandPct(unsigned long long cpu, unsigned long long wall, unsigned long long expect) {
+    if (wall < 10000000ULL || expect < 10000000ULL) return -1;       // короче 1 с
+    unsigned long long diff = wall > expect ? wall - expect : expect - wall;
+    unsigned long long tol = expect / 4;
+    if (tol < 30000000ULL) tol = 30000000ULL;                        // допуск: четверть времени, не меньше 3 с
+    if (diff > tol) return -1;
+    unsigned long long p = 100ULL * cpu / wall;
+    if (p < (unsigned long long)MIN_DEMAND_PCT) p = MIN_DEMAND_PCT;
+    if (p > (unsigned long long)MAX_DEMAND_PCT) p = MAX_DEMAND_PCT;
+    return (int)p;
+}
+
+// Можно ли запустить следующее окно очереди прямо сейчас. limitOpen — очередь «все пачки»: одновременно открыто не больше
+// openLimit окон (закрытые через F12 освобождают место). Свободная ОЗУ должна вмещать окно и запас; если окон нет
+// вообще (running = 0), память не проверяем: освобождать нечего.
+enum { GATE_OK = 0, GATE_FULL = 1, GATE_RAM = 2 };
+static int LaunchGate(bool limitOpen, int running, int openLimit, unsigned availMb, int clientMb) {
+    if (openLimit < 1) openLimit = 1;
+    if (limitOpen && running >= openLimit) return GATE_FULL;
+    if (clientMb < 1) clientMb = 1;
+    if (running > 0 && availMb < (unsigned)clientMb + LOW_MARGIN_MB) return GATE_RAM;
+    return GATE_OK;
 }
 
 // Время секундомера «м:сс.д»
@@ -2306,7 +2344,7 @@ static void LoadLaunch() {
     g_loadT = DEF_LOAD_S;
     g_clientMb = DEF_CLIENT_MB;
     g_reserveMb = DEF_RESERVE_MB;
-    g_parMax = DEF_PAR_MAX;
+    g_demand = DEF_DEMAND_PCT;
     g_asked = false;
     if (!g_ini[0]) return;
     int v = (int)GetPrivateProfileIntW(L"launch", L"perbatch", DEF_PER_BATCH, g_ini);
@@ -2319,8 +2357,8 @@ static void LoadLaunch() {
     g_clientMb = (v >= MIN_CLIENT_MB && v <= MAX_CLIENT_MB) ? v : DEF_CLIENT_MB;
     v = (int)GetPrivateProfileIntW(L"launch", L"reservemb", DEF_RESERVE_MB, g_ini);
     g_reserveMb = (v >= 0 && v <= MAX_RESERVE_MB) ? v : DEF_RESERVE_MB;
-    v = (int)GetPrivateProfileIntW(L"launch", L"parmax", DEF_PAR_MAX, g_ini);
-    g_parMax = (v >= 1 && v <= MAX_PAR) ? v : DEF_PAR_MAX;
+    v = (int)GetPrivateProfileIntW(L"launch", L"demand", DEF_DEMAND_PCT, g_ini);
+    g_demand = (v >= MIN_DEMAND_PCT && v <= MAX_DEMAND_PCT) ? v : DEF_DEMAND_PCT;
     g_asked = GetPrivateProfileIntW(L"launch", L"asked", 0, g_ini) != 0;
     int cnt = (int)GetPrivateProfileIntW(L"launch", L"count", 0, g_ini);
     if (cnt > MAX_ACC) cnt = MAX_ACC;
@@ -2353,8 +2391,9 @@ static void SaveLaunch() {
     WritePrivateProfileStringW(L"launch", L"clientmb", num, g_ini);
     UtoW(num, (unsigned)g_reserveMb);
     WritePrivateProfileStringW(L"launch", L"reservemb", num, g_ini);
-    UtoW(num, (unsigned)g_parMax);
-    WritePrivateProfileStringW(L"launch", L"parmax", num, g_ini);
+    UtoW(num, (unsigned)g_demand);
+    WritePrivateProfileStringW(L"launch", L"demand", num, g_ini);
+    WritePrivateProfileStringW(L"launch", L"parmax", NULL, g_ini);       // старый ключ (потолок параллельной загрузки) больше не используется
     WritePrivateProfileStringW(L"launch", L"asked", g_asked ? L"1" : L"0", g_ini);
     UtoW(num, (unsigned)g_accN);
     WritePrivateProfileStringW(L"launch", L"count", num, g_ini);
@@ -2417,25 +2456,57 @@ static bool LaunchBat(int i) {
     return ok;
 }
 
+static DWORD g_lqNextAt, g_lqLast;     // когда можно запускать следующее окно; когда запущено последнее
+static bool  g_lqLimit, g_lqBlocked;   // очередь «все пачки» (ограничение открытых окон); очередь ждёт условий
+
+static int CountClients() {
+    DWORD p[MAX_CLIENTS];
+    int n = FindTargets(p);
+    return n < 0 ? 0 : n;
+}
+
 static void LaunchStop(bool say) {
     bool was = g_lqOn;
     KillTimer(g_hwnd, TIMER_LAUNCH);
     g_lqOn = false;
+    g_lqLimit = false;
+    g_lqBlocked = false;
     g_lqN = g_lqPos = 0;
     if (was && say) ShowToast(L"Запуск остановлен");
 }
 
+// Один шаг очереди; таймер тикает раз в секунду, пока очередь не пуста. Окно запускается, когда прошёл интервал и
+// выполнены условия LaunchGate по ФАКТИЧЕСКОМУ состоянию (сколько клиентов сейчас открыто, сколько ОЗУ свободно), а не
+// по расчёту: закрытые через F12 окна освобождают место следующим аккаунтам.
 static void LaunchStep() {
     if (!g_lqOn) return;
-    if (g_lqPos < g_lqN) {
-        int i = g_lq[g_lqPos++];
-        if (!LaunchBat(i)) ShowToast(L"Не удалось запустить батник (см. pw_tool.log)");
+    DWORD now = GetTickCount();
+    if ((int)(now - g_lqNextAt) < 0) return;
+    if (g_lqPos >= g_lqN) { LaunchStop(false); return; }
+    int running = CountClients();
+    if (g_lqPos > 0 && (DWORD)(now - g_lqLast) < 3000) ++running;   // только что запущенное окно может ещё не быть в списке процессов
+    unsigned avail = 0xFFFFFFFFu;                                  // не удалось узнать — не блокируем
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) avail = (unsigned)(ms.ullAvailPhys >> 20);
+    int gate = LaunchGate(g_lqLimit, running, g_perBatch, avail, g_clientMb);
+    if (gate != GATE_OK) {
+        if (!g_lqBlocked) {
+            g_lqBlocked = true;
+            ShowToast(gate == GATE_FULL ? L"Запуск ждёт: закройте готовые окна (F12)" : L"Запуск ждёт: не хватает свободной ОЗУ");
+        }
+        return;
     }
-    if (g_lqPos >= g_lqN) { KillTimer(g_hwnd, TIMER_LAUNCH); g_lqOn = false; }
+    g_lqBlocked = false;
+    int i = g_lq[g_lqPos++];
+    if (!LaunchBat(i)) ShowToast(L"Не удалось запустить батник (см. pw_tool.log)");
+    g_lqLast = now;
+    g_lqNextAt = now + (DWORD)g_delay * 1000u;
+    if (g_lqPos >= g_lqN) { KillTimer(g_hwnd, TIMER_LAUNCH); g_lqOn = false; g_lqBlocked = false; }
     RearmHook();                                            // запуск процесса мог задержать ответ хуку: ставим хук заново
 }
 
-static void LaunchStart(const int* idx, int n) {
+static void LaunchStart(const int* idx, int n, bool limitOpen) {
     if (n <= 0) return;
     if (g_lqOn) { ShowToast(L"Запуск уже идёт: дождитесь конца или остановите его в меню"); return; }
     if (n > MAX_ACC) n = MAX_ACC;
@@ -2443,6 +2514,9 @@ static void LaunchStart(const int* idx, int n) {
     g_lqN = n;
     g_lqPos = 0;
     g_lqOn = true;
+    g_lqLimit = limitOpen;
+    g_lqBlocked = false;
+    g_lqNextAt = GetTickCount();
     wchar_t t[96], num[12];
     t[0] = 0;
     Cat(t, 96, L"Запуск окон: ");
@@ -2454,23 +2528,28 @@ static void LaunchStart(const int* idx, int n) {
         Cat(t, 96, num);
         Cat(t, 96, L" с");
     }
+    if (limitOpen && n > g_perBatch) {
+        Cat(t, 96, L", открыто не больше ");
+        UtoW(num, (unsigned)g_perBatch);
+        Cat(t, 96, num);
+    }
     ShowToast(t);
-    LaunchStep();                                           // первое окно сразу, остальные по таймеру
-    if (g_lqOn) SetTimer(g_hwnd, TIMER_LAUNCH, (UINT)g_delay * 1000, NULL);
+    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);
+    LaunchStep();                                           // первое окно сразу (если хватает ОЗУ), остальные по таймеру
 }
 
 static void LaunchBatch(int k) {
     int idx[MAX_ACC];
-    LaunchStart(idx, BatchMembers(k, idx));
+    LaunchStart(idx, BatchMembers(k, idx), false);
 }
 
 static void LaunchAll() {
     int idx[MAX_ACC];
-    LaunchStart(idx, AllBatchIdx(idx));
+    LaunchStart(idx, AllBatchIdx(idx), true);                // все пачки подряд: одновременно открыто не больше размера пачки
 }
 
 static void LaunchOne(int i) {
-    if (i >= 0 && i < g_accN) LaunchStart(&i, 1);
+    if (i >= 0 && i < g_accN) LaunchStart(&i, 1, false);
 }
 
 // ---------- подбор числа окон и задержки ----------
@@ -2500,9 +2579,15 @@ static int DiskKind(const wchar_t* dir) {
 
 static ULONGLONG FtU(const FILETIME& f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 
-// Собирает сведения о компьютере и считает число окон в пачке и задержку (PlanLaunch); в info — описание для сообщения.
+static void AddNum(wchar_t* out, int cap, unsigned v) {
+    wchar_t num[12];
+    UtoW(num, v);
+    Cat(out, cap, num);
+}
+
+// Собирает сведения о компьютере и считает пачку и интервал (PlanLaunch); в info — понятное описание для сообщения.
 // byLoad: учитывать текущую загрузку ЦП (замер 0,3 с) и свободную ОЗУ сейчас, иначе — только характеристики ПК.
-static void CalcPlan(bool byLoad, int loadS, int clientMb, int reserveMb, int parMax, Plan* pl, wchar_t* info, int cap) {
+static void CalcPlan(bool byLoad, int loadS, int clientMb, int reserveMb, int demandPct, Plan* pl, wchar_t* info, int cap) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int cpus = (int)si.dwNumberOfProcessors;
@@ -2525,50 +2610,50 @@ static void CalcPlan(bool byLoad, int loadS, int clientMb, int reserveMb, int pa
         }
     }
     int disk = DiskKind(g_dir);
-    PlanLaunch(byLoad, cpus, totalMb, availMb, load, disk, loadS, AccInBatches(), clientMb, reserveMb, parMax, pl);
-    wchar_t num[12];
+    PlanLaunch(byLoad, cpus, totalMb, availMb, load, disk, loadS, AccInBatches(), clientMb, reserveMb, demandPct, pl);
     info[0] = 0;
-    Cat(info, cap, byLoad ? L"Расчёт по текущей нагрузке.\nОкон в пачке: " : L"Расчёт по характеристикам ПК.\nОкон в пачке: ");
-    UtoW(num, (unsigned)pl->n); Cat(info, cap, num);
-    Cat(info, cap, L", задержка: ");
-    UtoW(num, (unsigned)pl->delay); Cat(info, cap, num);
-    Cat(info, cap, L" с.\nОкон грузится сразу без замедления: ");
-    UtoW(num, (unsigned)pl->cap); Cat(info, cap, num);
-    Cat(info, cap, L".\nЯдер: ");
-    UtoW(num, (unsigned)cpus); Cat(info, cap, num);
-    if (byLoad) {
-        Cat(info, cap, L" (свободно ~");
-        UtoW(num, (unsigned)pl->cpus); Cat(info, cap, num);
-        Cat(info, cap, L", загрузка ЦП ");
-        UtoW(num, (unsigned)load); Cat(info, cap, num);
-        Cat(info, cap, L"%)");
+    Cat(info, cap, byLoad ? L"Расчёт по текущей нагрузке.\n" : L"Расчёт по характеристикам ПК.\n");
+    Cat(info, cap, L"Аккаунтов в пачке: "); AddNum(info, cap, (unsigned)pl->n);
+    Cat(info, cap, L", интервал: "); AddNum(info, cap, (unsigned)pl->delay);
+    Cat(info, cap, L" с.\nПочему: одновременно без замедления грузятся окон: ");
+    AddNum(info, cap, (unsigned)pl->cap);
+    Cat(info, cap, L" (ядер ");
+    AddNum(info, cap, (unsigned)cpus);
+    if (byLoad) { Cat(info, cap, L", загрузка ЦП "); AddNum(info, cap, (unsigned)load); Cat(info, cap, L"%"); }
+    Cat(info, cap, L"; окно при загрузке занимает ");
+    AddNum(info, cap, (unsigned)demandPct);
+    Cat(info, cap, L"% ядра; диск ");
+    Cat(info, cap, disk == 1 ? L"SSD" : disk == 2 ? L"HDD, не больше 2" : L"не определён");
+    Cat(info, cap, L"), плюс одно окно — ваше: пачка = ");
+    AddNum(info, cap, (unsigned)pl->cap + 1);
+    Cat(info, cap, L". В ОЗУ влезает окон: ");
+    AddNum(info, cap, (unsigned)pl->fit);
+    Cat(info, cap, L" (");
+    AddNum(info, cap, pl->ramMb);
+    Cat(info, cap, byLoad ? L" МБ свободно сейчас)." : L" МБ = вся ОЗУ минус резерв).");
+    if (!byLoad && availMb + 300 < pl->ramMb) {
+        Cat(info, cap, L"\nСейчас свободно всего ");
+        AddNum(info, cap, availMb);
+        Cat(info, cap, L" МБ: резерв ОЗУ, возможно, занижен — нажмите «Замер по запущенным окнам».");
     }
-    Cat(info, cap, L", ОЗУ под окна: ");
-    UtoW(num, pl->ramMb); Cat(info, cap, num);
-    Cat(info, cap, L" МБ, диск: ");
-    Cat(info, cap, disk == 1 ? L"SSD" : disk == 2 ? L"HDD" : L"не определён");
-    Cat(info, cap, L".\nВремя загрузки окна: ");
-    UtoW(num, (unsigned)loadS); Cat(info, cap, num);
-    Cat(info, cap, L" с, память окна: ");
-    UtoW(num, (unsigned)clientMb); Cat(info, cap, num);
-    Cat(info, cap, byLoad ? L" МБ, макс. сразу: " : L" МБ, резерв ОЗУ: ");
-    UtoW(num, (unsigned)(byLoad ? parMax : reserveMb)); Cat(info, cap, num);
-    if (!byLoad) { Cat(info, cap, L" МБ, макс. сразу: "); UtoW(num, (unsigned)parMax); Cat(info, cap, num); }
-    Cat(info, cap, L".\nЭто оценка: проверьте на практике.");
+    Cat(info, cap, L"\nЭто оценка по модели: проверьте на практике.");
     RearmHook();                                            // замер блокировал поток на 0,3 с
 }
 
 // ---------- замер по запущенным окнам игры ----------
-// Память окна — PrivateUsage (выделенная процессу память, не зависит от того, что система выгрузила в подкачку).
-// Резерв ОЗУ — сколько занято не окнами игры + запас. Потолок параллельной загрузки — из загрузки ЦП одним клиентом
-// за время от его запуска до «Стоп» (только когда окно одно и замер сделан сразу после загрузки: loading = true).
+// Память окна — PrivateUsage (выделенная процессу память: столбец «Выделенная память» в Диспетчере задач); как оценка
+// «сколько окон влезет» она с запасом. Резерв ОЗУ — сколько ФИЗИЧЕСКОЙ памяти занято не окнами игры: занято всего минус
+// резидентная часть окон (min(рабочий набор, выделенная память) на окно — обе величины физические) плюс запас.
+// Нагрузка на ЦП при загрузке (только секундомер, ровно одно окно): процессорное время клиента ÷ время от создания
+// его процесса до «Стоп». Это загрузка без ваших действий — при условии, что «Стоп» нажат сразу на экране выбора сервера.
 struct PwPmc { DWORD cb, faults; SIZE_T peakWs, ws, qpp, qp, qpnp, qnp, pagefile, peakPagefile, priv; };   // PROCESS_MEMORY_COUNTERS_EX
 typedef BOOL (WINAPI *GetPmiFn)(HANDLE, PwPmc*, DWORD);
 
-struct Meas { int n, clientMb, reserveMb, parMax, demandPct; };   // n — окон измерено (0 — ничего); parMax/demandPct: 0/-1 — не измерено
+// n — окон измерено (0 — ничего); demandPct: -1 — не замерено; wallMs — интервал, по которому считалась нагрузка
+struct Meas { int n, clientMb, reserveMb, demandPct, wallMs; };
 
-static void MeasureClients(Meas* m, bool loading) {
-    m->n = 0; m->clientMb = 0; m->reserveMb = 0; m->parMax = 0; m->demandPct = -1;
+static void MeasureClients(Meas* m, bool wantDemand, unsigned expectMs) {
+    m->n = 0; m->clientMb = 0; m->reserveMb = 0; m->demandPct = -1; m->wallMs = 0;
     HMODULE k = GetModuleHandleW(L"kernel32.dll");
     GetPmiFn gp = k ? reinterpret_cast<GetPmiFn>(Proc(k, "K32GetProcessMemoryInfo")) : NULL;
     if (!gp) return;
@@ -2577,7 +2662,7 @@ static void MeasureClients(Meas* m, bool loading) {
     if (cnt <= 0) return;
     FILETIME nowFt;
     GetSystemTimeAsFileTime(&nowFt);
-    ULONGLONG sum = 0;
+    ULONGLONG sumPriv = 0, sumRes = 0;
     int ok = 0;
     for (int i = 0; i < cnt; ++i) {
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
@@ -2585,17 +2670,17 @@ static void MeasureClients(Meas* m, bool loading) {
         PwPmc pc;
         pc.cb = sizeof(pc);
         pc.priv = 0;
+        pc.ws = 0;
         if (gp(h, &pc, sizeof(pc)) && pc.priv) {
-            sum += pc.priv;
+            sumPriv += pc.priv;
+            sumRes += (pc.ws < pc.priv) ? pc.ws : pc.priv;
             ++ok;
-            if (cnt == 1) {
+            if (wantDemand && cnt == 1) {
                 FILETIME cr, ex, kr, us;
-                if (GetProcessTimes(h, &cr, &ex, &kr, &us)) {
+                if (GetProcessTimes(h, &cr, &ex, &kr, &us) && FtU(nowFt) > FtU(cr)) {
                     ULONGLONG wall = FtU(nowFt) - FtU(cr), cpu = FtU(kr) + FtU(us);
-                    if (FtU(nowFt) > FtU(cr) && wall > 10000000ULL) {          // дольше 1 с
-                        ULONGLONG p = 100 * cpu / wall;
-                        m->demandPct = p > 6400 ? 6400 : (int)p;
-                    }
+                    m->wallMs = (int)(wall / 10000);
+                    m->demandPct = DemandPct(cpu, wall, (ULONGLONG)expectMs * 10000ULL);
                 }
             }
         }
@@ -2603,51 +2688,39 @@ static void MeasureClients(Meas* m, bool loading) {
     }
     if (!ok) return;
     m->n = ok;
-    unsigned avg = (unsigned)((sum / (ULONGLONG)ok) >> 20);
+    unsigned avg = (unsigned)((sumPriv / (ULONGLONG)ok) >> 20);
     m->clientMb = avg < MIN_CLIENT_MB ? MIN_CLIENT_MB : (avg > MAX_CLIENT_MB ? MAX_CLIENT_MB : (int)avg);
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms))
-        m->reserveMb = CalcReserve((unsigned)(ms.ullTotalPhys >> 20), (unsigned)(ms.ullAvailPhys >> 20), (unsigned)(sum >> 20));
-    if (loading && cnt == 1 && m->demandPct >= 0) {
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        m->parMax = ParMaxFromDemand((int)si.dwNumberOfProcessors, m->demandPct);
-    }
+        m->reserveMb = CalcReserve((unsigned)(ms.ullTotalPhys >> 20), (unsigned)(ms.ullAvailPhys >> 20), (unsigned)(sumRes >> 20));
 }
 
 static void MeasInfo(const Meas& m, wchar_t* info, int cap) {
-    wchar_t num[12];
     info[0] = 0;
     Cat(info, cap, L"Замер по запущенным окнам игры: ");
-    UtoW(num, (unsigned)m.n); Cat(info, cap, num);
-    Cat(info, cap, L".\nПамять одного окна: ");
-    UtoW(num, (unsigned)m.clientMb); Cat(info, cap, num);
+    AddNum(info, cap, (unsigned)m.n);
+    Cat(info, cap, L".\nПамять одного окна (выделенная, среднее): ");
+    AddNum(info, cap, (unsigned)m.clientMb);
     Cat(info, cap, L" МБ.");
     if (m.reserveMb > 0) {
-        Cat(info, cap, L"\nРезерв ОЗУ (занято не игрой + запас): ");
-        UtoW(num, (unsigned)m.reserveMb); Cat(info, cap, num);
+        Cat(info, cap, L"\nРезерв ОЗУ (занято не игрой + 300 МБ запаса, оценка): ");
+        AddNum(info, cap, (unsigned)m.reserveMb);
         Cat(info, cap, L" МБ.");
     }
-    if (m.parMax > 0) {
-        Cat(info, cap, L"\nНагрузка окна на ЦП при загрузке: ");
-        UtoW(num, (unsigned)m.demandPct); Cat(info, cap, num);
-        Cat(info, cap, L"% одного ядра, окон сразу: ");
-        UtoW(num, (unsigned)m.parMax); Cat(info, cap, num);
-        Cat(info, cap, L".");
-    }
-    Cat(info, cap, L"\nЗначения подставлены в поля; можно поправить вручную.");
+    Cat(info, cap, L"\nЗначения подставлены в поля. Лучше мерить, когда окна уже вошли в игру: на экране входа память меньше.");
 }
 
-// ---------- секундомер: замер времени загрузки одного окна ----------
-// Окно поверх всех: «Запустить» открывает выбранный аккаунт и включает отсчёт, «Стоп» — когда клиент готов к игре.
+// ---------- секундомер: замер времени и нагрузки загрузки одного окна ----------
+// Окно поверх всех: «Запустить» открывает выбранный аккаунт и включает отсчёт, «Стоп» — когда появился первый экран, где нужно
+// ваше действие (выбор сервера). Измеряется только загрузка: от запуска окна до «Стоп», без ваших действий в игре.
 struct SwCtx {
     DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
     int state;                 // 0 — ждём запуска, 1 — идёт отсчёт, 2 — остановлен
     DWORD t0, el;              // начало и прошедшее время, мс
     int acc;                   // какой аккаунт запускаем
     int result;                // результат, с
-    Meas meas;                 // замер памяти и нагрузки на ЦП, сделанный при «Стоп»
+    Meas meas;                 // замер нагрузки на ЦП, сделанный при «Стоп»
 };
 
 static void SwShow(HWND d, const SwCtx* c) {
@@ -2664,12 +2737,13 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
         if (c->d.dark) { DarkInit(d, &c->d); SendMessageW(d, DM_SETDEFID, IDC_SW_GO, 0); }
         SetWindowPos(d, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        wchar_t t[400];
+        wchar_t t[480];
         t[0] = 0;
-        Cat(t, 400, L"Аккаунт: ");
-        Cat(t, 400, g_acc[c->acc].login);
-        Cat(t, 400, L"\nЗакройте остальные окна игры и нажмите «Запустить»: откроется этот аккаунт и пойдёт отсчёт. "
-                    L"Когда клиент загрузился и в нём можно играть, нажмите «Стоп»: заодно замерятся память окна и нагрузка на ЦП.");
+        Cat(t, 480, L"Аккаунт: ");
+        Cat(t, 480, g_acc[c->acc].login);
+        Cat(t, 480, L"\nЗакройте остальные окна игры и нажмите «Запустить»: откроется этот аккаунт и пойдёт отсчёт. "
+                    L"Нажмите «Стоп» сразу, как появится выбор сервера (первое место, где нужно ваше действие). "
+                    L"Пока идёт отсчёт, ничего не делайте в окне: замеряются время загрузки и нагрузка на процессор только за этот отрезок.");
         SetDlgItemTextW(d, IDC_SW_HINT, t);
         FitTextCtl(d, IDC_SW_HINT, 24);
         return TRUE;
@@ -2700,17 +2774,17 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
                 c->el = 0;
                 c->state = 1;
                 SetTimer(d, TIMER_SW, 100, NULL);
-                SetDlgItemTextW(d, IDC_SW_GO, L"Стоп: окно готово");
+                SetDlgItemTextW(d, IDC_SW_GO, L"Стоп: выбор сервера");
             } else if (c->state == 1) {
                 c->el = GetTickCount() - c->t0;
                 c->state = 2;
                 KillTimer(d, TIMER_SW);
-                MeasureClients(&c->meas, true);          // память окна и нагрузка на ЦП сразу после загрузки
+                MeasureClients(&c->meas, true, (unsigned)c->el);   // нагрузка на ЦП за время загрузки (память здесь не берём: она ещё мала)
                 SwShow(d, c);
-                wchar_t t[40], num[12];
+                wchar_t t[40];
                 t[0] = 0;
                 Cat(t, 40, L"Принять: ");
-                UtoW(num, (unsigned)SecFromMs((unsigned)c->el)); Cat(t, 40, num);
+                AddNum(t, 40, (unsigned)SecFromMs((unsigned)c->el));
                 Cat(t, 40, L" с");
                 SetDlgItemTextW(d, IDOK, t);
                 SetDlgItemTextW(d, IDC_SW_GO, L"Готово");
@@ -2749,10 +2823,10 @@ static int RunStopwatch(HWND owner, int acc, Meas* out) {
     c.el = 0;
     c.acc = acc;
     c.result = 0;
-    c.meas.n = 0; c.meas.clientMb = 0; c.meas.reserveMb = 0; c.meas.parMax = 0; c.meas.demandPct = -1;
+    c.meas.n = 0; c.meas.clientMb = 0; c.meas.reserveMb = 0; c.meas.demandPct = -1; c.meas.wallMs = 0;
     const bool dk = c.d.dark;
     const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (dk ? BS_OWNERDRAW : 0);
-    alignas(4) WORD buf[400];
+    alignas(4) WORD buf[460];
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, WS_EX_TOPMOST);
@@ -2792,10 +2866,52 @@ static void OfferLaunchScan(HWND owner, bool changed) {
 }
 
 // ---------- окно «Запуск аккаунтов» ----------
+// Четыре блока: «Аккаунты и пачки», «Темп запуска», «Ресурсы компьютера», «Автоматический расчёт». Серые подписи объясняют поля.
 struct LaCtx {
     DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
-    bool sync;                 // поле названия меняется программой: не записывать
+    bool sync;                 // поле меняется программой: не реагировать на ввод
+    int cpus;                  // сведения о ПК для строки-итога (читаются один раз при открытии окна)
+    unsigned totalMb;
+    int disk;
 };
+
+// Заголовок блока: акцентный жирный текст и линия до края (в обеих темах)
+static void DrawSection(const DRAWITEMSTRUCT* di, bool dark) {
+    HDC dc = di->hDC;
+    RECT rc = di->rcItem;
+    HBRUSH b = CreateSolidBrush(dark ? CL_BG : GetSysColor(COLOR_BTNFACE));
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+    wchar_t t[48];
+    int n = GetWindowTextW(di->hwndItem, t, 48);
+    if (n < 0) n = 0;
+    HFONT f = reinterpret_cast<HFONT>(SendMessageW(di->hwndItem, WM_GETFONT, 0, 0));
+    HFONT bold = NULL;
+    LOGFONTW lf;
+    if (f && GetObjectW(f, sizeof(lf), &lf)) {
+        lf.lfWeight = FW_BOLD;
+        bold = CreateFontIndirectW(&lf);
+    }
+    HGDIOBJ of = SelectObject(dc, bold ? (HGDIOBJ)bold : (HGDIOBJ)f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, dark ? RGB(110, 178, 240) : RGB(0, 84, 160));
+    SIZE sz;
+    sz.cx = 0;
+    sz.cy = 0;
+    GetTextExtentPoint32W(dc, t, n, &sz);
+    DrawTextW(dc, t, n, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    HPEN pen = CreatePen(PS_SOLID, 1, dark ? CL_EDGE : RGB(190, 190, 190));
+    HGDIOBJ op = SelectObject(dc, pen);
+    int y = (rc.top + rc.bottom) / 2 + 1;
+    MoveToEx(dc, rc.left + (int)sz.cx + 6, y, NULL);
+    LineTo(dc, rc.right, y);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+    SelectObject(dc, of);
+    if (bold) DeleteObject(bold);
+}
+
+static bool IsHintId(int id) { return id >= IDC_LA_H1 && id <= IDC_LA_H5; }
 
 static void LaRelabel(HWND d) {                             // перезаполняет список, выделение сохраняется
     HWND lb = GetDlgItem(d, IDC_LA_LIST);
@@ -2854,10 +2970,39 @@ static void LaSetNum(HWND d, LaCtx* c, int id, int v) {          // записа
     c->sync = false;
 }
 
-static void LaApplyMeas(HWND d, LaCtx* c, const Meas& m) {       // подставить замеренные значения в поля и в настройки
+// Строка под «Ресурсами»: два разных предела по текущим значениям полей (по характеристикам ПК)
+static void LaInfo(HWND d, LaCtx* c) {
+    int cap = CpuCap(c->cpus * 100, g_demand, c->disk);
+    unsigned rs = (unsigned)(g_reserveMb < 0 ? 0 : g_reserveMb);
+    int fit = FitCount(c->totalMb > rs ? c->totalMb - rs : 0, g_clientMb);
+    wchar_t t[200];
+    t[0] = 0;
+    Cat(t, 200, L"Без замедления грузятся окон: ");
+    AddNum(t, 200, (unsigned)cap);
+    Cat(t, 200, L" (ядер ");
+    AddNum(t, 200, (unsigned)c->cpus);
+    Cat(t, 200, L", диск ");
+    Cat(t, 200, c->disk == 1 ? L"SSD" : c->disk == 2 ? L"HDD" : L"не определён");
+    Cat(t, 200, L"). В ОЗУ влезает окон: ");
+    AddNum(t, 200, (unsigned)fit);
+    Cat(t, 200, L".");
+    SetDlgItemTextW(d, IDC_LA_INFO, t);
+}
+
+// Поля «Интервал», «Время загрузки», «Память», «Резерв», «Нагрузка» -> настройки (при вводе: неполное число игнорируется)
+static void LaReadRes(HWND d, LaCtx* c) {
+    g_delay = ReadNum(d, IDC_LA_DELAY, 1, MAX_DELAY_S, g_delay);
+    g_loadT = ReadNum(d, IDC_LA_LOAD, 1, MAX_LOAD_S, g_loadT);
+    g_clientMb = ReadNum(d, IDC_LA_MEMMB, MIN_CLIENT_MB, MAX_CLIENT_MB, g_clientMb);
+    g_reserveMb = ReadNum(d, IDC_LA_RESMB, 0, MAX_RESERVE_MB, g_reserveMb);
+    g_demand = ReadNum(d, IDC_LA_DEMAND, MIN_DEMAND_PCT, MAX_DEMAND_PCT, g_demand);
+    LaInfo(d, c);
+}
+
+static void LaApplyMeas(HWND d, LaCtx* c, const Meas& m) {       // подставить замеренные память и резерв в поля и в настройки
     if (m.clientMb > 0) { g_clientMb = m.clientMb; LaSetNum(d, c, IDC_LA_MEMMB, m.clientMb); }
     if (m.reserveMb > 0) { g_reserveMb = m.reserveMb; LaSetNum(d, c, IDC_LA_RESMB, m.reserveMb); }
-    if (m.parMax > 0) { g_parMax = m.parMax; LaSetNum(d, c, IDC_LA_PARMAX, m.parMax); }
+    LaInfo(d, c);
 }
 
 static void LaSelect(HWND d, int i) {
@@ -2878,13 +3023,21 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
             SetWindowThemeFn swt = ux ? reinterpret_cast<SetWindowThemeFn>((void*)GetProcAddress(ux, "SetWindowTheme")) : NULL;
             if (swt) swt(GetDlgItem(d, IDC_LA_LIST), L"DarkMode_Explorer", NULL);
         }
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        c->cpus = si.dwNumberOfProcessors < 1 ? 1 : (int)si.dwNumberOfProcessors;
+        c->totalMb = 4096;
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) c->totalMb = (unsigned)(ms.ullTotalPhys >> 20);
+        c->disk = DiskKind(g_dir);
         c->sync = true;
         SetDlgItemInt(d, IDC_LA_N, (UINT)g_perBatch, FALSE);
         SetDlgItemInt(d, IDC_LA_DELAY, (UINT)g_delay, FALSE);
         SetDlgItemInt(d, IDC_LA_LOAD, (UINT)g_loadT, FALSE);
         SetDlgItemInt(d, IDC_LA_MEMMB, (UINT)g_clientMb, FALSE);
         SetDlgItemInt(d, IDC_LA_RESMB, (UINT)g_reserveMb, FALSE);
-        SetDlgItemInt(d, IDC_LA_PARMAX, (UINT)g_parMax, FALSE);
+        SetDlgItemInt(d, IDC_LA_DEMAND, (UINT)g_demand, FALSE);
         c->sync = false;
         SendDlgItemMessageW(d, IDC_LA_NAME, EM_LIMITTEXT, LA_NAME_LEN - 1, 0);
         SendDlgItemMessageW(d, IDC_LA_N, EM_LIMITTEXT, 2, 0);
@@ -2892,17 +3045,32 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         SendDlgItemMessageW(d, IDC_LA_LOAD, EM_LIMITTEXT, 3, 0);
         SendDlgItemMessageW(d, IDC_LA_MEMMB, EM_LIMITTEXT, 4, 0);
         SendDlgItemMessageW(d, IDC_LA_RESMB, EM_LIMITTEXT, 5, 0);
-        SendDlgItemMessageW(d, IDC_LA_PARMAX, EM_LIMITTEXT, 2, 0);
+        SendDlgItemMessageW(d, IDC_LA_DEMAND, EM_LIMITTEXT, 3, 0);
         LaRelabel(d);
         LaSelect(d, 0);
         LaSync(d, c);
+        LaInfo(d, c);
         return TRUE;
+    }
+    if (m == WM_CTLCOLORSTATIC && c && IsHintId(GetDlgCtrlID(reinterpret_cast<HWND>(l)))) {   // серые пояснения
+        HDC dc = reinterpret_cast<HDC>(w);
+        if (c->d.dark) {
+            SetTextColor(dc, RGB(150, 150, 150));
+            SetBkColor(dc, CL_BG);
+            return (INT_PTR)c->d.bg;
+        }
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkMode(dc, TRANSPARENT);
+        return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
     }
     if (c && DarkColors(d, m, w, &res)) return res;
     switch (m) {
-    case WM_DRAWITEM:
-        if (c && c->d.dark) { DrawDarkItem(reinterpret_cast<const DRAWITEMSTRUCT*>(l), &c->d); return TRUE; }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* di = reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        if (c && di->CtlID >= IDC_LA_SEC1 && di->CtlID <= IDC_LA_SEC4) { DrawSection(di, c->d.dark); return TRUE; }
+        if (c && c->d.dark) { DrawDarkItem(di, &c->d); return TRUE; }
         return FALSE;
+    }
     case WM_DESTROY:
         if (c) DarkFree(&c->d);
         return FALSE;
@@ -2943,6 +3111,13 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
                 if (ok && v >= 1 && v <= MAX_BATCH_N) { g_perBatch = (int)v; LaRelabel(d); LaSync(d, c); }
             }
             return TRUE;
+        case IDC_LA_DELAY:
+        case IDC_LA_LOAD:
+        case IDC_LA_MEMMB:
+        case IDC_LA_RESMB:
+        case IDC_LA_DEMAND:
+            if (HIWORD(w) == EN_CHANGE && !c->sync) LaReadRes(d, c);
+            return TRUE;
         case IDC_LA_SCAN:
             if (!IsDir(g_dir)) {
                 ShowMsg(d, L"Папка игры не найдена. Укажите её в настройках.", MB_ICONERROR);
@@ -2956,22 +3131,15 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
                     LaRelabel(d);
                     LaSelect(d, sel < 0 ? 0 : sel);
                     LaSync(d, c);
-                    wchar_t t[LA_LBL], num[12];
+                    wchar_t t[LA_LBL];
                     t[0] = 0;
                     Cat(t, LA_LBL, L"Найдено: ");
-                    UtoW(num, (unsigned)found); Cat(t, LA_LBL, num);
+                    AddNum(t, LA_LBL, (unsigned)found);
                     Cat(t, LA_LBL, L", добавлено новых: ");
-                    UtoW(num, (unsigned)added); Cat(t, LA_LBL, num);
+                    AddNum(t, LA_LBL, (unsigned)added);
                     Cat(t, LA_LBL, L".");
                     ShowMsg(d, t, MB_ICONINFORMATION);
                 }
-            }
-            return TRUE;
-        case IDC_LA_LOAD:
-            if (HIWORD(w) == EN_CHANGE && !c->sync) {
-                BOOL ok = FALSE;
-                UINT v = GetDlgItemInt(d, IDC_LA_LOAD, &ok, FALSE);
-                if (ok && v >= 1 && v <= MAX_LOAD_S) g_loadT = (int)v;
             }
             return TRUE;
         case IDC_LA_MEAS: {
@@ -2984,54 +3152,57 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
             if (sec > 0) {
                 g_loadT = sec;
                 LaSetNum(d, c, IDC_LA_LOAD, sec);
-                if (ms.n > 0) {
-                    LaApplyMeas(d, c, ms);
-                    wchar_t info[400];
-                    MeasInfo(ms, info, 400);
-                    ShowMsg(d, info, MB_ICONINFORMATION);
+                wchar_t info[560];
+                info[0] = 0;
+                Cat(info, 560, L"Время загрузки: ");
+                AddNum(info, 560, (unsigned)sec);
+                Cat(info, 560, L" с (от запуска до «Стоп»).\n");
+                if (ms.demandPct >= 0) {
+                    g_demand = ms.demandPct;
+                    LaSetNum(d, c, IDC_LA_DEMAND, ms.demandPct);
+                    Cat(info, 560, L"Нагрузка окна при загрузке: ");
+                    AddNum(info, 560, (unsigned)ms.demandPct);
+                    Cat(info, 560, L"% одного ядра (процессорное время клиента за ");
+                    AddNum(info, 560, (unsigned)((ms.wallMs + 500) / 1000));
+                    Cat(info, 560, L" с загрузки). Подставлено в поле.");
+                } else if (ms.n == 1) {
+                    Cat(info, 560, L"Нагрузка не замерена: время жизни окна не совпало с секундомером (возможно, окно игры уже было открыто до замера). "
+                                   L"Закройте все окна игры и повторите.");
+                } else if (ms.n == 0) {
+                    Cat(info, 560, L"Нагрузка не замерена: при «Стоп» не найдено окон игры (elementclient.exe).");
+                } else {
+                    Cat(info, 560, L"Нагрузка не замерена: нужно ровно одно открытое окно игры, а их было несколько.");
                 }
+                Cat(info, 560, L"\nПамять окна замеряйте кнопкой «Замер по запущенным окнам», когда окна уже в игре.");
+                LaReadRes(d, c);
+                ShowMsg(d, info, MB_ICONINFORMATION);
             }
             return TRUE;
         }
-        case IDC_LA_MEMMB:
-        case IDC_LA_RESMB:
-        case IDC_LA_PARMAX:
-            if (HIWORD(w) == EN_CHANGE && !c->sync) {
-                g_clientMb = ReadNum(d, IDC_LA_MEMMB, MIN_CLIENT_MB, MAX_CLIENT_MB, g_clientMb);
-                g_reserveMb = ReadNum(d, IDC_LA_RESMB, 0, MAX_RESERVE_MB, g_reserveMb);
-                g_parMax = ReadNum(d, IDC_LA_PARMAX, 1, MAX_PAR, g_parMax);
-            }
-            return TRUE;
         case IDC_LA_MEASMEM: {
             Meas ms;
-            MeasureClients(&ms, false);
+            MeasureClients(&ms, false, 0);
             if (ms.n == 0) {
-                ShowMsg(d, L"Не найдено запущенных окон игры (elementclient.exe). Запустите окна, дождитесь загрузки "
+                ShowMsg(d, L"Не найдено запущенных окон игры (elementclient.exe). Запустите окна, дождитесь входа в игру "
                            L"и повторите замер.", MB_ICONWARNING);
                 return TRUE;
             }
             LaApplyMeas(d, c, ms);
-            wchar_t info[400];
-            MeasInfo(ms, info, 400);
+            wchar_t info[500];
+            MeasInfo(ms, info, 500);
             ShowMsg(d, info, MB_ICONINFORMATION);
             return TRUE;
         }
         case IDC_LA_CALC:
         case IDC_LA_CALC2: {
-            wchar_t info[400];
+            wchar_t info[600];
             Plan pl;
-            BOOL ok = FALSE;
-            UINT tv = GetDlgItemInt(d, IDC_LA_LOAD, &ok, FALSE);
-            int ts = (ok && tv >= 1 && tv <= MAX_LOAD_S) ? (int)tv : g_loadT;
-            int cm = ReadNum(d, IDC_LA_MEMMB, MIN_CLIENT_MB, MAX_CLIENT_MB, g_clientMb);
-            int rm = ReadNum(d, IDC_LA_RESMB, 0, MAX_RESERVE_MB, g_reserveMb);
-            int pm = ReadNum(d, IDC_LA_PARMAX, 1, MAX_PAR, g_parMax);
-            CalcPlan(LOWORD(w) == IDC_LA_CALC2, ts, cm, rm, pm, &pl, info, 400);
+            LaReadRes(d, c);                                // берём значения прямо из полей
+            CalcPlan(LOWORD(w) == IDC_LA_CALC2, g_loadT, g_clientMb, g_reserveMb, g_demand, &pl, info, 600);
             g_perBatch = pl.n;
-            c->sync = true;
-            SetDlgItemInt(d, IDC_LA_N, (UINT)pl.n, FALSE);
-            SetDlgItemInt(d, IDC_LA_DELAY, (UINT)pl.delay, FALSE);
-            c->sync = false;
+            g_delay = pl.delay;
+            LaSetNum(d, c, IDC_LA_N, pl.n);
+            LaSetNum(d, c, IDC_LA_DELAY, pl.delay);
             LaRelabel(d);
             LaSync(d, c);
             ShowMsg(d, info, MB_ICONINFORMATION);
@@ -3047,7 +3218,8 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
             if (ok && v >= 1) g_loadT = (v > MAX_LOAD_S) ? MAX_LOAD_S : (int)v;
             g_clientMb = ReadNum(d, IDC_LA_MEMMB, MIN_CLIENT_MB, MAX_CLIENT_MB, g_clientMb);
             g_reserveMb = ReadNum(d, IDC_LA_RESMB, 0, MAX_RESERVE_MB, g_reserveMb);
-            g_parMax = ReadNum(d, IDC_LA_PARMAX, 1, MAX_PAR, g_parMax);
+            v = GetDlgItemInt(d, IDC_LA_DEMAND, &ok, FALSE);
+            if (ok && v >= 1) g_demand = (v < (UINT)MIN_DEMAND_PCT) ? MIN_DEMAND_PCT : (v > (UINT)MAX_DEMAND_PCT ? MAX_DEMAND_PCT : (int)v);
             SaveLaunch();
             EndDialog(d, 1);
             return TRUE;
@@ -3075,50 +3247,69 @@ static void OpenLaunch(HWND owner) {
     c.d.icon = 0;
     c.d.ask = 0;
     c.sync = false;
+    c.cpus = 1;
+    c.totalMb = 4096;
+    c.disk = 0;
     const bool dk = c.d.dark;
     const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (dk ? BS_OWNERDRAW : 0);
     const DWORD EDT = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
-    alignas(4) WORD buf[1100];
+    const DWORD LBL = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
+    const DWORD SEC = WS_CHILD | WS_VISIBLE | SS_OWNERDRAW;
+    alignas(4) WORD buf[2800];
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
-    PutW(p, 29);
-    PutW(p, 0); PutW(p, 0); PutW(p, 336); PutW(p, 270);
+    PutW(p, 37);
+    PutW(p, 0); PutW(p, 0); PutW(p, 380); PutW(p, 312);
     PutW(p, 0); PutW(p, 0);
     PutS(p, L"Запуск аккаунтов");
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 8, 320, 10, 0xFFFF, 0x0082, L"Аккаунты и пачки (порядок меняется кнопками справа):");
+    // ----- левая колонка: аккаунты и пачки, автоматический расчёт -----
+    PutItem(p, buf, SEC, 8, 6, 178, 10, IDC_LA_SEC1, 0x0082, L"Аккаунты и пачки");
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            8, 20, 200, 112, IDC_LA_LIST, 0x0083, L"");
-    PutItem(p, buf, BTN, 214, 20, 55, 15, IDC_LA_UP,   0x0080, L"Вверх");
-    PutItem(p, buf, BTN, 273, 20, 55, 15, IDC_LA_DOWN, 0x0080, L"Вниз");
-    PutItem(p, buf, BTN, 214, 38, 114, 15, IDC_LA_DEL, 0x0080, L"Убрать из списка");
-    PutItem(p, buf, BTN, 214, 56, 114, 15, IDC_LA_SCAN, 0x0080, L"Найти батники в папке игры");
-    PutItem(p, buf, BTN, 214, 74, 114, 15, IDC_LA_SINGLE, 0x0080, L"");
-    PutItem(p, buf, BTN, 214, 92, 114, 15, IDC_LA_HIDE, 0x0080, L"");
-    // Нижний блок: две колонки «подпись + поле». Подписи шире текста с запасом (замерено по Arial/Tahoma 8 pt и по
-    // более широкому DejaVu: до 68 ед. диалога): левая колонка 72, правая 68 — ни одна подпись не переносится.
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 138, 72, 10, 0xFFFF, 0x0082, L"Название пачки:");
-    PutItem(p, buf, EDT, 82, 135, 126, 13, IDC_LA_NAME, 0x0081, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 160, 72, 10, 0xFFFF, 0x0082, L"Окон в пачке:");
-    PutItem(p, buf, EDT | ES_NUMBER, 82, 157, 28, 13, IDC_LA_N, 0x0081, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 176, 160, 68, 10, 0xFFFF, 0x0082, L"Задержка, с:");
-    PutItem(p, buf, EDT | ES_NUMBER, 246, 157, 30, 13, IDC_LA_DELAY, 0x0081, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 178, 72, 10, 0xFFFF, 0x0082, L"Загрузка окна, с:");
-    PutItem(p, buf, EDT | ES_NUMBER, 82, 175, 28, 13, IDC_LA_LOAD, 0x0081, L"");
-    PutItem(p, buf, BTN, 118, 174, 76, 15, IDC_LA_MEAS, 0x0080, L"Замерить...");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 196, 72, 10, 0xFFFF, 0x0082, L"Память окна, МБ:");
-    PutItem(p, buf, EDT | ES_NUMBER, 82, 193, 30, 13, IDC_LA_MEMMB, 0x0081, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 176, 196, 68, 10, 0xFFFF, 0x0082, L"Резерв ОЗУ, МБ:");
-    PutItem(p, buf, EDT | ES_NUMBER, 246, 193, 34, 13, IDC_LA_RESMB, 0x0081, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 214, 72, 10, 0xFFFF, 0x0082, L"Сразу, окон:");
-    PutItem(p, buf, EDT | ES_NUMBER, 82, 211, 22, 13, IDC_LA_PARMAX, 0x0081, L"");
-    PutItem(p, buf, BTN, 118, 210, 76, 15, IDC_LA_MEASMEM, 0x0080, L"Замер по окнам");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 232, 72, 10, 0xFFFF, 0x0082, L"Авто-расчёт:");
-    PutItem(p, buf, BTN, 82, 228, 50, 15, IDC_LA_CALC, 0x0080, L"По ПК");
-    PutItem(p, buf, BTN, 136, 228, 70, 15, IDC_LA_CALC2, 0x0080, L"По нагрузке");
-    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 216, 250, 54, 15, IDOK, 0x0080, L"Сохранить");
-    PutItem(p, buf, BTN, 274, 250, 54, 15, IDCANCEL, 0x0080, L"Отмена");
+            8, 18, 178, 88, IDC_LA_LIST, 0x0083, L"");
+    PutItem(p, buf, BTN, 8,   110, 56, 14, IDC_LA_UP,   0x0080, L"Вверх");
+    PutItem(p, buf, BTN, 66,  110, 56, 14, IDC_LA_DOWN, 0x0080, L"Вниз");
+    PutItem(p, buf, BTN, 124, 110, 62, 14, IDC_LA_DEL,  0x0080, L"Убрать");
+    PutItem(p, buf, BTN, 8, 127, 178, 14, IDC_LA_SCAN,   0x0080, L"Найти батники в папке игры");
+    PutItem(p, buf, BTN, 8, 143, 178, 14, IDC_LA_SINGLE, 0x0080, L"");
+    PutItem(p, buf, BTN, 8, 159, 178, 14, IDC_LA_HIDE,   0x0080, L"");
+    PutItem(p, buf, LBL, 8, 180, 66, 10, 0xFFFF, 0x0082, L"Название пачки:");
+    PutItem(p, buf, EDT, 76, 177, 110, 13, IDC_LA_NAME, 0x0081, L"");
+    PutItem(p, buf, LBL, 8, 196, 82, 10, 0xFFFF, 0x0082, L"Аккаунтов в пачке:");
+    PutItem(p, buf, EDT | ES_NUMBER, 92, 193, 26, 13, IDC_LA_N, 0x0081, L"");
+    PutItem(p, buf, LBL, 8, 210, 178, 36, IDC_LA_H1, 0x0082,
+            L"Пачка — аккаунты, запускаемые вместе одним пунктом меню. Сколько грузятся сразу и сколько влезает в ОЗУ — "
+            L"справа, это другие числа.");
+    PutItem(p, buf, SEC, 8, 250, 178, 10, IDC_LA_SEC4, 0x0082, L"Автоматический расчёт");
+    PutItem(p, buf, BTN, 8,  262, 86, 15, IDC_LA_CALC,  0x0080, L"По ПК");
+    PutItem(p, buf, BTN, 98, 262, 88, 15, IDC_LA_CALC2, 0x0080, L"По нагрузке");
+    PutItem(p, buf, LBL, 8, 281, 178, 24, IDC_LA_H5, 0x0082,
+            L"Подставляют «Аккаунтов в пачке» и интервал. «По ПК» не зависит от запущенных программ.");
+    // ----- правая колонка: темп запуска, ресурсы компьютера -----
+    PutItem(p, buf, SEC, 196, 6, 176, 10, IDC_LA_SEC2, 0x0082, L"Темп запуска");
+    PutItem(p, buf, LBL, 196, 20, 126, 10, 0xFFFF, 0x0082, L"Интервал между запусками, с:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 18, 30, 13, IDC_LA_DELAY, 0x0081, L"");
+    PutItem(p, buf, LBL, 196, 33, 176, 24, IDC_LA_H2, 0x0082,
+            L"Пауза между стартами окон. Расчёт ставит: время загрузки ÷ окон, грузящихся без замедления.");
+    PutItem(p, buf, LBL, 196, 62, 126, 10, 0xFFFF, 0x0082, L"Время загрузки окна, с:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 60, 30, 13, IDC_LA_LOAD, 0x0081, L"");
+    PutItem(p, buf, BTN, 196, 76, 176, 14, IDC_LA_MEAS, 0x0080, L"Замерить секундомером...");
+    PutItem(p, buf, LBL, 196, 92, 176, 24, IDC_LA_H3, 0x0082,
+            L"От запуска окна до выбора сервера. Секундомер заодно замеряет нагрузку окна на процессор.");
+    PutItem(p, buf, SEC, 196, 121, 176, 10, IDC_LA_SEC3, 0x0082, L"Ресурсы компьютера");
+    PutItem(p, buf, LBL, 196, 135, 126, 10, 0xFFFF, 0x0082, L"Память одного окна, МБ:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 133, 34, 13, IDC_LA_MEMMB, 0x0081, L"");
+    PutItem(p, buf, LBL, 196, 151, 126, 10, 0xFFFF, 0x0082, L"Резерв ОЗУ, МБ:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 149, 34, 13, IDC_LA_RESMB, 0x0081, L"");
+    PutItem(p, buf, LBL, 196, 167, 126, 10, 0xFFFF, 0x0082, L"Нагрузка окна при загрузке, %:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 165, 30, 13, IDC_LA_DEMAND, 0x0081, L"");
+    PutItem(p, buf, BTN, 196, 182, 176, 14, IDC_LA_MEASMEM, 0x0080, L"Замер по запущенным окнам");
+    PutItem(p, buf, LBL, 196, 198, 176, 24, IDC_LA_H4, 0x0082,
+            L"Память и резерв мерьте, когда окна уже в игре. 100% нагрузки = окно занимает одно ядро целиком.");
+    PutItem(p, buf, LBL, 196, 226, 176, 34, IDC_LA_INFO, 0x0082, L"");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 252, 290, 58, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN, 314, 290, 58, 15, IDCANCEL, 0x0080, L"Отмена");
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, LaProc,
                             reinterpret_cast<LPARAM>(&c));
 }
@@ -3575,12 +3766,12 @@ static void AddLaunchMenu(HMENU m) {
     const int maxW = GetSystemMetrics(SM_CXSCREEN) * 40 / 100;     // подпись пачки не шире 40% экрана
     int bt = BatchTotal();
     if (g_lqOn) {
-        wchar_t t[64], num[12];
+        wchar_t t[96];
         t[0] = 0;
-        Cat(t, 64, L"Остановить запуск (осталось ");
-        UtoW(num, (unsigned)(g_lqN - g_lqPos));
-        Cat(t, 64, num);
-        Cat(t, 64, L")");
+        Cat(t, 96, L"Остановить запуск (осталось ");
+        AddNum(t, 96, (unsigned)(g_lqN - g_lqPos));
+        if (g_lqBlocked) Cat(t, 96, L"; ждёт: закройте готовые окна или освободите ОЗУ");
+        Cat(t, 96, L")");
         AppendMenuW(m, MF_STRING, ID_STOP, t);
     }
     for (int k = 0; k < bt; ++k) if (!g_bhide[k]) AddBatchItem(m, k, maxW);

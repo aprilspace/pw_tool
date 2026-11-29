@@ -13,7 +13,6 @@ static bool Cat(wchar_t* dst, int cap, const wchar_t* s) {
     dst[n] = 0; return true;
 }
 #include "logic_extract.inc"
-#define PC(c, r, d) ParCap(c, r, d, DEF_CLIENT_MB, DEF_PAR_MAX)
 #define FC(r) FitCount(r, DEF_CLIENT_MB)
 
 static int fails = 0, checks = 0;
@@ -202,92 +201,124 @@ static void test_three_state() {
     reset(); CHECK(AccInBatches() == 0);
 }
 
+#define PL(by, cpus, tot, av, ld, dk, T, ac, cm, rm, dm, pp) PlanLaunch(by, cpus, tot, av, ld, dk, T, ac, cm, rm, dm, pp)
+
 static void test_plan() {
-    // ParCap: ядра (до DEF_PAR_MAX), память, HDD
-    CHECK(PC(4, 5400, 1) == 4); CHECK(PC(4, 5400, 0) == 4); CHECK(PC(8, 5400, 1) == 6); CHECK(PC(16, 60000, 1) == 6);
-    CHECK(PC(0, 5400, 1) == 1); CHECK(PC(-3, 5400, 1) == 1); CHECK(PC(4, 100, 1) == 1); CHECK(PC(4, 600, 1) == 2);
-    CHECK(PC(4, 900, 1) == 3); CHECK(PC(4, 5400, 2) == 2); CHECK(PC(1, 5400, 2) == 1); CHECK(PC(3, 5400, 2) == 2);
-    CHECK(PC(2, 5400, 2) == 2); CHECK(PC(6, 5400, 1) == 6); CHECK(PC(7, 5400, 1) == 6);
+    // CpuCap: (процессор - 50) / нагрузка окна, не меньше 1, HDD не больше 2
+    CHECK(CpuCap(400, 100, 1) == 3); CHECK(CpuCap(400, 100, 0) == 3); CHECK(CpuCap(400, 60, 1) == 5); CHECK(CpuCap(400, 50, 1) == 7);
+    CHECK(CpuCap(400, 40, 1) == 8); CHECK(CpuCap(400, 10, 1) == 8);                    // нагрузка ниже 40% считается как 40%
+    CHECK(CpuCap(100, 100, 1) == 1); CHECK(CpuCap(0, 100, 1) == 1); CHECK(CpuCap(-300, 100, 1) == 1); CHECK(CpuCap(50, 100, 1) == 1);
+    CHECK(CpuCap(150, 100, 1) == 1); CHECK(CpuCap(250, 100, 1) == 2); CHECK(CpuCap(800, 100, 1) == 7);
+    CHECK(CpuCap(400, 100, 2) == 2); CHECK(CpuCap(100, 100, 2) == 1); CHECK(CpuCap(1600, 100, 2) == 2);
+    CHECK(CpuCap(400, 800, 1) == 1); CHECK(CpuCap(400, 5000, 1) == 1);                  // нагрузка выше 800% срезается
+    CHECK(CpuCap(16000, 5000, 1) == 19); CHECK(CpuCap(16000, 800, 1) == 19);              // верхняя граница нагрузки
+    CHECK(CpuCap(1000000, 40, 1) == MAX_PAR); CHECK(CpuCap(400, 0, 1) == 8); CHECK(CpuCap(400, -5, 1) == 8);
+    CHECK(CpuCap(4 * 100, DEF_DEMAND_PCT, 1) == 3);                                     // 4 ядра при нагрузке по умолчанию: 3, а не 4
     // DelayFromT
     CHECK(DelayFromT(45, 4) == 12); CHECK(DelayFromT(45, 2) == 23); CHECK(DelayFromT(45, 1) == 45); CHECK(DelayFromT(45, 0) == 45);
     CHECK(DelayFromT(0, 4) == MIN_DELAY_S); CHECK(DelayFromT(2, 4) == MIN_DELAY_S); CHECK(DelayFromT(600, 1) == 600); CHECK(DelayFromT(9999, 1) == 600);
     CHECK(DelayFromT(45, 6) == 8); CHECK(DelayFromT(12, 4) == 3); CHECK(DelayFromT(13, 4) == 4); CHECK(DelayFromT(-5, 1) == MIN_DELAY_S);
-    CHECK(DelayFromT(1200, 4) == 150);
+    CHECK(DelayFromT(1200, 4) == 150); CHECK(DelayFromT(45, 3) == 15);
     // FitCount
-    CHECK(FC(0) == 1); CHECK(FC(299) == 1); CHECK(FC(300) == 1); CHECK(FC(599) == 1); CHECK(FC(600) == 2);
-    CHECK(FC(5400) == 18); CHECK(FC(100000) == MAX_BATCH_N); CHECK(FC(9600) == MAX_BATCH_N); CHECK(FC(9300) == 31); CHECK(FC(9900) == MAX_BATCH_N); CHECK(FC(9599) == 31);
+    CHECK(FitCount(0, 300) == 1); CHECK(FitCount(299, 300) == 1); CHECK(FitCount(300, 300) == 1); CHECK(FitCount(599, 300) == 1); CHECK(FitCount(600, 300) == 2);
+    CHECK(FitCount(5400, 300) == 18); CHECK(FitCount(100000, 300) == MAX_BATCH_N); CHECK(FitCount(9600, 300) == MAX_BATCH_N); CHECK(FitCount(9300, 300) == 31);
+    CHECK(FitCount(9900, 300) == MAX_BATCH_N); CHECK(FitCount(9899, 300) == 32);
+    CHECK(FitCount(5400, 600) == 9); CHECK(FitCount(5400, 0) == MAX_BATCH_N); CHECK(FitCount(5400, 5400) == 1); CHECK(FitCount(599, 600) == 1);
     // BalancedN
     CHECK(BalancedN(10, 17) == 10); CHECK(BalancedN(10, 8) == 5); CHECK(BalancedN(64, 32) == 32); CHECK(BalancedN(33, 32) == 17);
     CHECK(BalancedN(0, 7) == 7); CHECK(BalancedN(5, 0) == 1); CHECK(BalancedN(5, 100) == 5); CHECK(BalancedN(7, 3) == 3);
     CHECK(BalancedN(13, 4) == 4); CHECK(BalancedN(12, 5) == 4); CHECK(BalancedN(100, 40) == 25); CHECK(BalancedN(10, 10) == 10); CHECK(BalancedN(11, 10) == 6);
-    // PlanLaunch: по характеристикам загрузка и свободная ОЗУ не влияют
+    CHECK(BalancedN(30, 4) == 4); CHECK(BalancedN(30, 5) == 5); CHECK(BalancedN(30, 15) == 15);
+    // PlanLaunch, «по ПК»: ноутбук владельца (4 ядра, ~7 ГБ, 30 аккаунтов, T = 45 с). Пачка = грузящиеся + 1, а не «всё, что влезло в ОЗУ»
     Plan a, b;
-    PlanLaunch(false, 4, 7168, 100, 99, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a);
-    CHECK(a.ramMb == 7168 - DEF_RESERVE_MB && a.cpus == 4 && a.cap == 4 && a.n == 10 && a.delay == 12);
-    PlanLaunch(false, 4, 7168, 5000, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &b);
+    PL(false, 4, 7168, 100, 99, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a);
+    CHECK(a.cap == 3 && a.fit == 17 && a.n == 4 && a.delay == 15 && a.ramMb == 7168 - DEF_RESERVE_MB && a.cpuPct == 400);
+    PL(false, 4, 7168, 5000, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &b);    // свободная ОЗУ и загрузка «по ПК» не влияют
     CHECK(b.n == a.n && b.delay == a.delay && b.cap == a.cap && b.ramMb == a.ramMb);
-    PlanLaunch(false, 4, 7168, 0, 0, 2, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cap == 2 && a.delay == 23 && a.n == 10);
-    PlanLaunch(false, 4, 7168, 0, 0, 0, 45, 5, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.n == 5 && a.delay == 12);       // 5 окон > 4 в параллель
-    PlanLaunch(false, 4, 7168, 0, 0, 0, 45, 4, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.n == 4 && a.cap == 4 && a.delay == MIN_DELAY_S);   // ровно помещаются
-    PlanLaunch(false, 8, 60000, 0, 0, 1, 45, 3, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.n == 3 && a.cap == 6 && a.delay == MIN_DELAY_S);
-    PlanLaunch(false, 8, 60000, 0, 0, 1, 45, 20, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.n == 20 && a.cap == 6 && a.delay == 8);
-    PlanLaunch(false, 4, 1000, 0, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.ramMb == 0 && a.n == 1 && a.cap == 1 && a.delay == MIN_DELAY_S);   // ОЗУ меньше резерва
-    PlanLaunch(false, 4, DEF_RESERVE_MB + 300, 0, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.ramMb == 300 && a.n == 1);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 0, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.n == FC(7168 - DEF_RESERVE_MB));
-    PlanLaunch(false, 2, 3000 + DEF_RESERVE_MB, 0, 0, 1, 60, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.ramMb == 3000 && a.n == 10 && a.cap == 2 && a.delay == 30);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 20, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.delay == 5);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 20, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &b); CHECK(b.delay == a.delay);
-    // по текущей нагрузке: свободные ядра и свободная ОЗУ сейчас; характеристики «всего» не важны
-    PlanLaunch(true, 4, 99999, 900, 50, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cpus == 2 && a.ramMb == 900 && a.n == 3 && a.cap == 2 && a.delay == 23);
-    PlanLaunch(true, 3, 99999, 5400, 50, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cpus == 2);                 // (3*50+50)/100 = 2: округление, а не отбрасывание
-    PlanLaunch(true, 4, 99999, 5400, 100, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cpus == 1 && a.cap == 1 && a.delay == 45);
-    PlanLaunch(true, 4, 99999, 5400, 150, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cpus == 1);
-    PlanLaunch(true, 4, 99999, 5400, -50, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cpus == 4 && a.cap == 4);
-    PlanLaunch(true, 4, 99999, 5400, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cpus == 4 && a.n == 10 && a.delay == 12);
-    PlanLaunch(true, 4, 0, 0, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.ramMb == 0 && a.n == 1 && a.cap == 1);
-    PlanLaunch(true, 4, 99999, 5400, 0, 2, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); CHECK(a.cap == 2 && a.delay == 23);
-    // нагрузка не меняет результат режима «по ПК», но меняет режим «по нагрузке»
-    PlanLaunch(true, 4, 7168, 5400, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &a); PlanLaunch(true, 4, 7168, 5400, 75, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &b); CHECK(b.delay > a.delay);
-    // свойства: границы и согласованность на широком переборе параметров
-    for (int by = 0; by < 2; ++by) for (int cpus = 1; cpus <= 24; cpus += 3) for (unsigned tot = 0; tot < 40000; tot += 1700)
-        for (int ld = -10; ld <= 110; ld += 20) for (int dk = 0; dk < 3; ++dk) for (int T = 1; T <= 600; T += 97) for (int ac = 0; ac <= 64; ac += 9) {
-            Plan p; PlanLaunch(by != 0, cpus, tot, tot / 2, ld, dk, T, ac, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_PAR_MAX, &p);
-            CHECK(p.n >= 1 && p.n <= MAX_BATCH_N); CHECK(p.cap >= 1 && p.cap <= DEF_PAR_MAX && p.cap <= cpus);
-            CHECK(p.delay >= MIN_DELAY_S && p.delay <= MAX_DELAY_S); CHECK(p.cpus >= 1 && p.cpus <= cpus);
-            if (ac > 0) CHECK(p.n <= ac); CHECK(p.n <= FC(p.ramMb));
+    PL(false, 4, 7168, 0, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, 60, &a); CHECK(a.cap == 5 && a.n == 6 && a.delay == 9);        // замерено 60% ядра: грузятся 5 + ваше
+    PL(false, 4, 7168, 0, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.n == 4 && a.delay == 15);       // 10 аккаунтов: 4+4+2
+    PL(false, 4, 7168, 0, 0, 1, 45, 3, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.n == 3 && a.cap == 3 && a.delay == MIN_DELAY_S);   // не больше cap: все сразу
+    PL(false, 4, 7168, 0, 0, 1, 45, 0, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.n == 4);                          // аккаунтов нет: размер по модели
+    PL(false, 4, 7168, 0, 0, 2, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cap == 2 && a.n == 3 && a.delay == 23);        // HDD
+    PL(false, 4, 1000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.fit == 1 && a.n == 1 && a.delay == MIN_DELAY_S);   // ОЗУ меньше резерва: одно окно, ждать нечего
+    PL(false, 4, 7168, 0, 0, 1, 45, 30, 1000, 1800, DEF_DEMAND_PCT, &a); CHECK(a.fit == 5 && a.n == 4);                              // 5 окон по 1000 МБ: ограничивает процессор
+    PL(false, 4, 3000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, 1000, DEF_DEMAND_PCT, &a); CHECK(a.fit == 6 && a.n == 4);
+    PL(false, 4, 2000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, 1000, DEF_DEMAND_PCT, &a); CHECK(a.fit == 3 && a.cap == 3 && a.n == 3 && a.delay == MIN_DELAY_S);   // память ограничивает: n = fit
+    PL(false, 4, 7168, 0, 0, 1, 45, 30, 300, 0, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 7168);
+    PL(false, 4, 7168, 0, 0, 1, 45, 30, 300, -5, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 7168);
+    PL(false, 4, 7168, 0, 0, 1, 45, 30, 300, 9000, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.n == 1);
+    PL(false, 0, 7168, 0, 0, 1, 45, 30, 300, 1800, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 100 && a.cap == 1 && a.n == 2 && a.delay == 45);   // 0 ядер -> 1
+    // «по нагрузке»: свободная доля ЦП и свободная ОЗУ сейчас; «всего» не важно
+    PL(true, 4, 99999, 900, 50, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 200 && a.cap == 1 && a.ramMb == 900 && a.fit == 3 && a.n == 2 && a.delay == 45);
+    PL(true, 4, 99999, 5400, 100, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 0 && a.cap == 1 && a.n == 2);
+    PL(true, 4, 99999, 5400, 150, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 0);
+    PL(true, 4, 99999, 5400, -50, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 400 && a.cap == 3);
+    PL(true, 4, 0, 0, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.fit == 1 && a.n == 1);
+    // главное: на простаивающем ПК оба режима дают одну пачку и один интервал, даже когда ОЗУ «сейчас» и «по характеристикам» различаются
+    PL(false, 4, 7168, 3000, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a);
+    PL(true, 4, 7168, 3000, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &b);
+    CHECK(a.n == b.n && a.delay == b.delay && a.cap == b.cap && a.n == 4);
+    PL(true, 4, 7168, 5400, 75, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &b); CHECK(b.n < a.n && b.cap < a.cap);       // под нагрузкой пачка меньше
+    // свойства на широком переборе
+    for (int by = 0; by < 2; ++by) for (int cpus = 0; cpus <= 24; cpus += 3) for (unsigned tot = 0; tot < 40000; tot += 1700)
+        for (int ld = -10; ld <= 110; ld += 20) for (int dk = 0; dk < 3; ++dk) for (int T = 1; T <= 600; T += 97) for (int ac = 0; ac <= 64; ac += 9)
+        for (int dm = 20; dm <= 900; dm += 220) {
+            Plan p; PL(by != 0, cpus, tot, tot / 2, ld, dk, T, ac, DEF_CLIENT_MB, DEF_RESERVE_MB, dm, &p);
+            CHECK(p.n >= 1 && p.n <= MAX_BATCH_N); CHECK(p.cap >= 1 && p.cap <= MAX_PAR);
+            CHECK(p.delay >= MIN_DELAY_S && p.delay <= MAX_DELAY_S);
+            if (ac > 0) CHECK(p.n <= ac);
+            CHECK(p.n <= FitCount(p.ramMb, DEF_CLIENT_MB)); CHECK(p.n <= p.cap + 1);      // пачка не больше «грузящиеся + 1» и помещается в ОЗУ
             if (dk == 2) CHECK(p.cap <= 2);
-            if (p.n > p.cap) CHECK(p.delay >= T / p.cap || p.delay == MAX_DELAY_S);
+            if (p.n > p.cap) CHECK(p.delay >= T / p.cap || p.delay == MAX_DELAY_S); else CHECK(p.delay == MIN_DELAY_S);
         }
-    // свои параметры ПК: память окна, резерв, потолок параллельной загрузки
-    CHECK(ParCap(8, 5400, 1, 300, 3) == 3); CHECK(ParCap(8, 5400, 1, 300, 0) == 1); CHECK(ParCap(2, 5400, 1, 300, 8) == 2);
-    CHECK(ParCap(8, 1000, 1, 500, 8) == 2); CHECK(ParCap(8, 1000, 1, 0, 8) == 8); CHECK(ParCap(8, 1000, 1, -5, 8) == 8);
-    CHECK(ParCap(8, 5400, 2, 300, 8) == 2);
-    CHECK(FitCount(5400, 600) == 9); CHECK(FitCount(5400, 0) == MAX_BATCH_N); CHECK(FitCount(5400, 5400) == 1); CHECK(FitCount(599, 600) == 1);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 10, 300, 3168, 4, &a); CHECK(a.ramMb == 4000 && a.n == 10 && a.cap == 4 && a.delay == 12);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 10, 1000, 1800, 4, &a); CHECK(a.ramMb == 5368 && a.n == 5 && a.cap == 4 && a.delay == 12);   // 5 окон по 1000 МБ: 5+5
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 10, 300, 1800, 2, &a); CHECK(a.cap == 2 && a.delay == 23);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 10, 300, 0, 4, &a); CHECK(a.ramMb == 7168);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 10, 300, -5, 4, &a); CHECK(a.ramMb == 7168);
-    PlanLaunch(false, 4, 7168, 0, 0, 1, 45, 10, 300, 9000, 4, &a); CHECK(a.ramMb == 0 && a.n == 1);
-    PlanLaunch(true, 4, 99999, 1200, 0, 1, 45, 10, 400, 1800, 4, &a); CHECK(a.ramMb == 1200 && a.n == 3 && a.cap == 3);
-    PlanLaunch(true, 8, 99999, 9000, 0, 1, 45, 20, 300, 1800, 3, &a); CHECK(a.cap == 3 && a.delay == 15);
-    // CalcReserve: занято не игрой + запас
+    // CalcReserve: занято физической памяти не игрой + запас
     CHECK(CalcReserve(7000, 2400, 2500) == 2100 + RESERVE_MARGIN_MB); CHECK(CalcReserve(7000, 2400, 0) == 4600 + RESERVE_MARGIN_MB);
     CHECK(CalcReserve(7000, 2400, 9000) == RESERVE_MARGIN_MB); CHECK(CalcReserve(7000, 7000, 0) == RESERVE_MARGIN_MB);
     CHECK(CalcReserve(2000, 3000, 0) == RESERVE_MARGIN_MB); CHECK(CalcReserve(900000, 0, 0) == MAX_RESERVE_MB);
-    // ParMaxFromDemand: ядра / нагрузка окна
-    CHECK(ParMaxFromDemand(4, 100) == 4); CHECK(ParMaxFromDemand(4, 200) == 2); CHECK(ParMaxFromDemand(4, 400) == 1); CHECK(ParMaxFromDemand(4, 50) == 8);
-    CHECK(ParMaxFromDemand(4, 10) == 16); CHECK(ParMaxFromDemand(4, 25) == 16); CHECK(ParMaxFromDemand(1, 100) == 1); CHECK(ParMaxFromDemand(4, 150) == 3);
-    CHECK(ParMaxFromDemand(16, 25) == MAX_PAR); CHECK(ParMaxFromDemand(4, 300) == 1); CHECK(ParMaxFromDemand(0, 100) == 1); CHECK(ParMaxFromDemand(4, 6400) == 1);
-    CHECK(ParMaxFromDemand(4, 24) == 16); CHECK(ParMaxFromDemand(4, 0) == 16);
-    // свойства при разных параметрах ПК
-    for (int cm = 50; cm <= 4000; cm += 650) for (int rm = 0; rm <= 5000; rm += 1250) for (int pm = 1; pm <= 32; pm += 5)
-        for (int by = 0; by < 2; ++by) for (int ac = 0; ac <= 64; ac += 21) for (int cpus = 1; cpus <= 16; cpus += 5) {
-            Plan p; PlanLaunch(by != 0, cpus, 8000, 3000, 30, 1, 45, ac, cm, rm, pm, &p);
-            CHECK(p.n >= 1 && p.n <= MAX_BATCH_N); CHECK(p.cap >= 1 && p.cap <= pm && p.cap <= cpus);
-            CHECK(p.n <= FitCount(p.ramMb, cm)); CHECK(p.delay >= MIN_DELAY_S && p.delay <= MAX_DELAY_S);
-            if (ac > 0) CHECK(p.n <= ac);
+    // DemandPct: нагрузка клиента за время загрузки; расхождение с секундомером — замер недостоверен
+    const unsigned long long S = 10000000ULL;                                                  // 1 с в единицах по 100 нс
+    CHECK(DemandPct(45 * S, 45 * S, 45 * S) == 100); CHECK(DemandPct(27 * S, 45 * S, 45 * S) == 60); CHECK(DemandPct(90 * S, 45 * S, 45 * S) == 200);
+    CHECK(DemandPct(1 * S, 45 * S, 45 * S) == MIN_DEMAND_PCT); CHECK(DemandPct(0, 45 * S, 45 * S) == MIN_DEMAND_PCT);
+    CHECK(DemandPct(900 * S, 45 * S, 45 * S) == MAX_DEMAND_PCT);
+    CHECK(DemandPct(45 * S, 43 * S, 45 * S) == 104);                                          // процесс создан чуть позже кнопки: допустимо
+    CHECK(DemandPct(45 * S, 48 * S, 45 * S) != -1);
+    CHECK(DemandPct(45 * S, 200 * S, 45 * S) == -1);                                          // окно жило гораздо дольше секундомера (было открыто раньше)
+    CHECK(DemandPct(45 * S, 10 * S, 45 * S) == -1);
+    CHECK(DemandPct(10 * S, 7 * S, 5 * S) != -1); CHECK(DemandPct(10 * S, 9 * S, 5 * S) == -1);   // короткий замер: допуск не меньше 3 с
+    CHECK(DemandPct(S, 2 * S, S / 2) == -1); CHECK(DemandPct(S / 4, S / 2, 2 * S) == -1); CHECK(DemandPct(20 * S, 13 * S, 10 * S) != -1);   // границы проверок
+    CHECK(DemandPct(45 * S, 0, 45 * S) == -1); CHECK(DemandPct(45 * S, 45 * S, 0) == -1); CHECK(DemandPct(S / 2, S / 2, S / 2) == -1);   // короче 1 с
+    CHECK(DemandPct(100 * S, 240 * S, 240 * S) == 41);                                         // допуск 25%: 240 против 300 с — ещё можно
+    CHECK(DemandPct(100 * S, 240 * S, 300 * S) != -1); CHECK(DemandPct(100 * S, 240 * S, 330 * S) == -1);
+    CHECK(DemandPct(20 * S, 10 * S, 12 * S) == 200); CHECK(DemandPct(20 * S, 10 * S, 13 * S) == 200); CHECK(DemandPct(20 * S, 10 * S, 14 * S) == -1);   // допуск: четверть времени, не меньше 3 с
+    // LaunchGate: фактическое состояние решает, можно ли запускать следующее окно
+    CHECK(LaunchGate(true, 3, 4, 5000, 300) == GATE_OK); CHECK(LaunchGate(true, 4, 4, 5000, 300) == GATE_FULL); CHECK(LaunchGate(true, 9, 4, 5000, 300) == GATE_FULL);
+    CHECK(LaunchGate(false, 9, 4, 5000, 300) == GATE_OK);                                      // одна пачка / один аккаунт: число открытых не ограничено
+    CHECK(LaunchGate(false, 3, 4, 555, 300) == GATE_RAM); CHECK(LaunchGate(false, 3, 4, 556, 300) == GATE_OK);   // нужно «память окна + запас»
+    CHECK(LaunchGate(true, 3, 4, 100, 300) == GATE_RAM); CHECK(LaunchGate(true, 4, 4, 100, 300) == GATE_FULL);   // «все закрыть» важнее памяти
+    CHECK(LaunchGate(false, 0, 4, 0, 300) == GATE_OK); CHECK(LaunchGate(true, 0, 4, 10, 300) == GATE_OK);       // открытых нет: ждать нечего, не зависаем
+    CHECK(LaunchGate(true, 0, 0, 5000, 300) == GATE_OK); CHECK(LaunchGate(true, 1, 0, 5000, 300) == GATE_FULL); // лимит < 1 считается как 1
+    CHECK(LaunchGate(false, 2, 4, 400, 0) == GATE_OK); CHECK(LaunchGate(false, 2, 4, 256, 0) == GATE_RAM);
+    // сценарий очереди «все пачки»: 30 аккаунтов, одновременно не больше 4; пользователь закрывает окно через 70 с после запуска (F12).
+    // Моделируем секунду за секундой тот же алгоритм, что в LaunchStep: интервал + LaunchGate по фактическому числу окон и свободной ОЗУ.
+    for (int lim = 1; lim <= 8; lim += 1) for (int delayS = 1; delayS <= 20; delayS += 7) for (int hold = 20; hold <= 120; hold += 50) {
+        const int N = 30; const unsigned freeTotal = 3200; const int cm = 300;
+        int started = 0, running = 0, maxRun = 0, lastStart = -1000, closeAt[64]; int t = 0; bool ramViolation = false;
+        for (t = 0; t < 20000 && (started < N || running > 0); ++t) {
+            for (int i = 0; i < started; ++i) if (closeAt[i] == t) --running;                // закрытие окна
+            if (started < N && t - lastStart >= delayS) {
+                int rn = running + ((started > 0 && t - lastStart < 3) ? 1 : 0);          // как в LaunchStep: недавно запущенное окно считаем
+                unsigned avail = freeTotal > (unsigned)(running * cm) ? freeTotal - (unsigned)(running * cm) : 0;
+                if (LaunchGate(true, rn, lim, avail, cm) == GATE_OK) {
+                    if (running > 0 && avail < (unsigned)cm + LOW_MARGIN_MB) ramViolation = true;
+                    closeAt[started++] = t + hold; ++running; lastStart = t;
+                    if (running > maxRun) maxRun = running;
+                }
+            }
         }
+        CHECK(started == N); CHECK(running == 0); CHECK(maxRun <= lim); CHECK(!ramViolation);
+        if (hold >= lim * delayS + 5) CHECK(maxRun == lim);                                  // место используется полностью, очередь не простаивает
+        CHECK(maxRun * cm <= (int)freeTotal);                                               // физически поместилось
+    }
     // секундомер
     wchar_t t[24];
     FmtTime(t, 24, 0); CHECK(eqw(t, L"0:00.0")); FmtTime(t, 24, 59999); CHECK(eqw(t, L"0:59.9")); FmtTime(t, 24, 60000); CHECK(eqw(t, L"1:00.0"));
