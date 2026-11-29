@@ -14,6 +14,7 @@ static bool Cat(wchar_t* dst, int cap, const wchar_t* s) {
 }
 #include "logic_extract.inc"
 #define FC(r) FitCount(r, DEF_CLIENT_MB)
+#define TR 1800                      // резерв ОЗУ в этих тестах (числа ожиданий посчитаны под него)
 
 static int fails = 0, checks = 0;
 #define CHECK(c) do { ++checks; if (!(c)) { ++fails; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
@@ -231,16 +232,16 @@ static void test_plan() {
     CHECK(BalancedN(30, 4) == 4); CHECK(BalancedN(30, 5) == 5); CHECK(BalancedN(30, 15) == 15);
     // PlanLaunch, «по ПК»: ноутбук владельца (4 ядра, ~7 ГБ, 30 аккаунтов, T = 45 с). Пачка = грузящиеся + 1, а не «всё, что влезло в ОЗУ»
     Plan a, b;
-    PL(false, 4, 7168, 100, 99, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a);
-    CHECK(a.cap == 3 && a.fit == 17 && a.n == 4 && a.delay == 15 && a.ramMb == 7168 - DEF_RESERVE_MB && a.cpuPct == 400);
-    PL(false, 4, 7168, 5000, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &b);    // свободная ОЗУ и загрузка «по ПК» не влияют
+    PL(false, 4, 7168, 100, 99, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a);
+    CHECK(a.cap == 3 && a.fit == 17 && a.n == 4 && a.delay == 15 && a.ramMb == 7168 - TR && a.cpuPct == 400);
+    PL(false, 4, 7168, 5000, 0, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &b);    // свободная ОЗУ и загрузка «по ПК» не влияют
     CHECK(b.n == a.n && b.delay == a.delay && b.cap == a.cap && b.ramMb == a.ramMb);
-    PL(false, 4, 7168, 0, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, 60, &a); CHECK(a.cap == 5 && a.n == 6 && a.delay == 9);        // замерено 60% ядра: грузятся 5 + ваше
-    PL(false, 4, 7168, 0, 0, 1, 45, 10, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.n == 4 && a.delay == 15);       // 10 аккаунтов: 4+4+2
-    PL(false, 4, 7168, 0, 0, 1, 45, 3, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.n == 3 && a.cap == 3 && a.delay == MIN_DELAY_S);   // не больше cap: все сразу
-    PL(false, 4, 7168, 0, 0, 1, 45, 0, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.n == 4);                          // аккаунтов нет: размер по модели
-    PL(false, 4, 7168, 0, 0, 2, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cap == 2 && a.n == 3 && a.delay == 23);        // HDD
-    PL(false, 4, 1000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.fit == 1 && a.n == 1 && a.delay == MIN_DELAY_S);   // ОЗУ меньше резерва: одно окно, ждать нечего
+    PL(false, 4, 7168, 0, 0, 1, 45, 30, DEF_CLIENT_MB, TR, 60, &a); CHECK(a.cap == 5 && a.n == 6 && a.delay == 9);        // замерено 60% ядра: грузятся 5 + ваше
+    PL(false, 4, 7168, 0, 0, 1, 45, 10, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.n == 4 && a.delay == 15);       // 10 аккаунтов: 4+4+2
+    PL(false, 4, 7168, 0, 0, 1, 45, 3, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.n == 3 && a.cap == 3 && a.delay == MIN_DELAY_S);   // не больше cap: все сразу
+    PL(false, 4, 7168, 0, 0, 1, 45, 0, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.n == 4);                          // аккаунтов нет: размер по модели
+    PL(false, 4, 7168, 0, 0, 2, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.cap == 2 && a.n == 3 && a.delay == 23);        // HDD
+    PL(false, 4, 1000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.fit == 1 && a.n == 1 && a.delay == MIN_DELAY_S);   // ОЗУ меньше резерва: одно окно, ждать нечего
     PL(false, 4, 7168, 0, 0, 1, 45, 30, 1000, 1800, DEF_DEMAND_PCT, &a); CHECK(a.fit == 5 && a.n == 4);                              // 5 окон по 1000 МБ: ограничивает процессор
     PL(false, 4, 3000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, 1000, DEF_DEMAND_PCT, &a); CHECK(a.fit == 6 && a.n == 4);
     PL(false, 4, 2000, 0, 0, 1, 45, 30, DEF_CLIENT_MB, 1000, DEF_DEMAND_PCT, &a); CHECK(a.fit == 3 && a.cap == 3 && a.n == 3 && a.delay == MIN_DELAY_S);   // память ограничивает: n = fit
@@ -249,21 +250,21 @@ static void test_plan() {
     PL(false, 4, 7168, 0, 0, 1, 45, 30, 300, 9000, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.n == 1);
     PL(false, 0, 7168, 0, 0, 1, 45, 30, 300, 1800, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 100 && a.cap == 1 && a.n == 2 && a.delay == 45);   // 0 ядер -> 1
     // «по нагрузке»: свободная доля ЦП и свободная ОЗУ сейчас; «всего» не важно
-    PL(true, 4, 99999, 900, 50, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 200 && a.cap == 1 && a.ramMb == 900 && a.fit == 3 && a.n == 2 && a.delay == 45);
-    PL(true, 4, 99999, 5400, 100, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 0 && a.cap == 1 && a.n == 2);
-    PL(true, 4, 99999, 5400, 150, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 0);
-    PL(true, 4, 99999, 5400, -50, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 400 && a.cap == 3);
-    PL(true, 4, 0, 0, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.fit == 1 && a.n == 1);
+    PL(true, 4, 99999, 900, 50, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 200 && a.cap == 1 && a.ramMb == 900 && a.fit == 3 && a.n == 2 && a.delay == 45);
+    PL(true, 4, 99999, 5400, 100, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 0 && a.cap == 1 && a.n == 2);
+    PL(true, 4, 99999, 5400, 150, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 0);
+    PL(true, 4, 99999, 5400, -50, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.cpuPct == 400 && a.cap == 3);
+    PL(true, 4, 0, 0, 0, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a); CHECK(a.ramMb == 0 && a.fit == 1 && a.n == 1);
     // главное: на простаивающем ПК оба режима дают одну пачку и один интервал, даже когда ОЗУ «сейчас» и «по характеристикам» различаются
-    PL(false, 4, 7168, 3000, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &a);
-    PL(true, 4, 7168, 3000, 0, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &b);
+    PL(false, 4, 7168, 3000, 0, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &a);
+    PL(true, 4, 7168, 3000, 0, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &b);
     CHECK(a.n == b.n && a.delay == b.delay && a.cap == b.cap && a.n == 4);
-    PL(true, 4, 7168, 5400, 75, 1, 45, 30, DEF_CLIENT_MB, DEF_RESERVE_MB, DEF_DEMAND_PCT, &b); CHECK(b.n < a.n && b.cap < a.cap);       // под нагрузкой пачка меньше
+    PL(true, 4, 7168, 5400, 75, 1, 45, 30, DEF_CLIENT_MB, TR, DEF_DEMAND_PCT, &b); CHECK(b.n < a.n && b.cap < a.cap);       // под нагрузкой пачка меньше
     // свойства на широком переборе
     for (int by = 0; by < 2; ++by) for (int cpus = 0; cpus <= 24; cpus += 3) for (unsigned tot = 0; tot < 40000; tot += 1700)
         for (int ld = -10; ld <= 110; ld += 20) for (int dk = 0; dk < 3; ++dk) for (int T = 1; T <= 600; T += 97) for (int ac = 0; ac <= 64; ac += 9)
         for (int dm = 20; dm <= 900; dm += 220) {
-            Plan p; PL(by != 0, cpus, tot, tot / 2, ld, dk, T, ac, DEF_CLIENT_MB, DEF_RESERVE_MB, dm, &p);
+            Plan p; PL(by != 0, cpus, tot, tot / 2, ld, dk, T, ac, DEF_CLIENT_MB, TR, dm, &p);
             CHECK(p.n >= 1 && p.n <= MAX_BATCH_N); CHECK(p.cap >= 1 && p.cap <= MAX_PAR);
             CHECK(p.delay >= MIN_DELAY_S && p.delay <= MAX_DELAY_S);
             if (ac > 0) CHECK(p.n <= ac);
@@ -271,10 +272,23 @@ static void test_plan() {
             if (dk == 2) CHECK(p.cap <= 2);
             if (p.n > p.cap) CHECK(p.delay >= T / p.cap || p.delay == MAX_DELAY_S); else CHECK(p.delay == MIN_DELAY_S);
         }
-    // CalcReserve: занято физической памяти не игрой + запас
-    CHECK(CalcReserve(7000, 2400, 2500) == 2100 + RESERVE_MARGIN_MB); CHECK(CalcReserve(7000, 2400, 0) == 4600 + RESERVE_MARGIN_MB);
-    CHECK(CalcReserve(7000, 2400, 9000) == RESERVE_MARGIN_MB); CHECK(CalcReserve(7000, 7000, 0) == RESERVE_MARGIN_MB);
-    CHECK(CalcReserve(2000, 3000, 0) == RESERVE_MARGIN_MB); CHECK(CalcReserve(900000, 0, 0) == MAX_RESERVE_MB);
+    // ReserveForBuild: резерв ОЗУ по умолчанию — значения владельца: Windows 10 = 2,8 ГБ, Windows 11 = 4,4 ГБ
+    CHECK(RESERVE_W10_MB == 2867 && RESERVE_W11_MB == 4506);                           // 2,8*1024 и 4,4*1024
+    CHECK(ReserveForBuild(19045) == 2867); CHECK(ReserveForBuild(10240) == 2867); CHECK(ReserveForBuild(0) == 2867);
+    CHECK(ReserveForBuild(21999) == 2867); CHECK(ReserveForBuild(22000) == 4506); CHECK(ReserveForBuild(22631) == 4506);
+    CHECK(ReserveForBuild(26100) == 4506); CHECK(ReserveForBuild(4294967295u) == 4506);
+    // «По ПК» не зависит от текущей нагрузки, «По нагрузке» при нулевой нагрузке даёт то же самое
+    for (int cpus = 1; cpus <= 16; cpus += 3) for (unsigned tot = 2000; tot <= 33000; tot += 2300) for (int rs = 0; rs <= 6000; rs += 1500)
+        for (int dk = 0; dk < 3; ++dk) for (int T = 5; T <= 300; T += 59) for (int ac = 0; ac <= 40; ac += 13) for (int dm = 40; dm <= 400; dm += 120)
+        for (int cm = 150; cm <= 900; cm += 250) {
+            Plan x, y, z;
+            PL(false, cpus, tot, 123, 77, dk, T, ac, cm, rs, dm, &x);                       // «чужая» нагрузка и свободная ОЗУ — любые
+            PL(false, cpus, tot, 9999, 0, dk, T, ac, cm, rs, dm, &y);
+            CHECK(x.n == y.n && x.delay == y.delay && x.cap == y.cap && x.fit == y.fit && x.ramMb == y.ramMb && x.cpuPct == y.cpuPct);
+            unsigned avail = tot > (unsigned)rs ? tot - (unsigned)rs : 0;                    // свободно ровно «всё минус резерв», ЦП свободен
+            PL(true, cpus, 1, avail, 0, dk, T, ac, cm, 0, dm, &z);
+            CHECK(x.n == z.n && x.delay == z.delay && x.cap == z.cap && x.fit == z.fit);
+        }
     // DemandPct: нагрузка клиента за время загрузки; расхождение с секундомером — замер недостоверен
     const unsigned long long S = 10000000ULL;                                                  // 1 с в единицах по 100 нс
     CHECK(DemandPct(45 * S, 45 * S, 45 * S) == 100); CHECK(DemandPct(27 * S, 45 * S, 45 * S) == 60); CHECK(DemandPct(90 * S, 45 * S, 45 * S) == 200);

@@ -93,10 +93,6 @@ muts=[
 ('EscAmp(pre, cap, g_bname[k]);\n        Cat(pre, cap, L": ");', 'Cat(pre, cap, g_bname[k]);\n        Cat(pre, cap, L": ");'),
 ('EscAmp(pre, cap, g_bname[k]);\n        Cat(pre, cap, L": ");', 'EscAmp(pre, cap, g_bname[k]);'),
 ('UtoW(num, (unsigned)(k + 1));\n    Cat(pre, cap, L"Пачка ");', 'UtoW(num, (unsigned)k);\n    Cat(pre, cap, L"Пачка ");'),
-('unsigned used = totalMb > availMb ? totalMb - availMb : 0;', 'unsigned used = totalMb - availMb;'),
-('unsigned used = totalMb > availMb ? totalMb - availMb : 0;', 'unsigned used = totalMb;'),
-('r += RESERVE_MARGIN_MB;', 'r += 0;'),
-('if (r > MAX_RESERVE_MB) r = MAX_RESERVE_MB;', 'if (0) r = MAX_RESERVE_MB;'),
 ('if (demandPct < MIN_DEMAND_PCT) demandPct = MIN_DEMAND_PCT;', 'if (0) demandPct = MIN_DEMAND_PCT;'),
 ('if (demandPct > MAX_DEMAND_PCT) demandPct = MAX_DEMAND_PCT;', 'if (0) demandPct = MAX_DEMAND_PCT;'),
 ('int eff = cpuPct - SYS_CPU_PCT;', 'int eff = cpuPct;'),
@@ -117,6 +113,13 @@ muts=[
 ('ram = totalMb > rs ? totalMb - rs : 0;', 'ram = totalMb - rs;'),
 ('unsigned rs = reserveMb < 0 ? 0u : (unsigned)reserveMb;', 'unsigned rs = (unsigned)reserveMb;'),
 ('unsigned rs = reserveMb < 0 ? 0u : (unsigned)reserveMb;', 'unsigned rs = 1800;'),
+('return build >= WIN11_BUILD ? RESERVE_W11_MB : RESERVE_W10_MB;', 'return build > WIN11_BUILD ? RESERVE_W11_MB : RESERVE_W10_MB;'),
+('return build >= WIN11_BUILD ? RESERVE_W11_MB : RESERVE_W10_MB;', 'return build >= 19000 ? RESERVE_W11_MB : RESERVE_W10_MB;'),
+('return build >= WIN11_BUILD ? RESERVE_W11_MB : RESERVE_W10_MB;', 'return build >= WIN11_BUILD ? RESERVE_W10_MB : RESERVE_W11_MB;'),
+('return build >= WIN11_BUILD ? RESERVE_W11_MB : RESERVE_W10_MB;', 'return RESERVE_W10_MB;'),
+('#define RESERVE_W10_MB  2867', '#define RESERVE_W10_MB  2800'),
+('#define RESERVE_W11_MB  4506', '#define RESERVE_W11_MB  4400'),
+('#define WIN11_BUILD     22000', '#define WIN11_BUILD     22001'),
 ('o->cap = CpuCap(pct, demandPct, disk);', 'o->cap = CpuCap(pct, DEF_DEMAND_PCT, disk);'),
 ('o->cap = CpuCap(pct, demandPct, disk);', 'o->cap = CpuCap(cpus * 100, demandPct, disk);'),
 ('o->cap = CpuCap(pct, demandPct, disk);', 'o->cap = CpuCap(pct, demandPct, 1);'),
@@ -155,7 +158,11 @@ for i,(a,b) in enumerate(muts):
     if src.count(a)<1: print("MUT %d: pattern not found: %s"%(i,a[:50])); bad+=1; continue
     m=src.replace(a,b,1)
     open('mut_main.cpp','w',encoding='utf-8').write(m)
-    r=subprocess.run(['bash','run_tests.sh','mut_main.cpp'],capture_output=True,text=True)
+    try:
+        r=subprocess.run(['bash','run_tests.sh','mut_main.cpp'],capture_output=True,text=True,timeout=300)
+    except subprocess.TimeoutExpired:
+        print('TIMEOUT (считается пойманной: тест завис) %d: %s'%(i,a[:50].replace('\n',' '))); continue
+    if i%10==0: print('progress',i,flush=True)
     out=r.stdout+r.stderr
     if r.returncode!=0 and 'checks=' not in out and 'ERROR: AddressSanitizer' not in out and 'runtime error' not in out:
         print('COMPILE ERROR %d: %s'%(i,a[:60].replace('\n',' '))); bad+=1; continue
