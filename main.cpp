@@ -1,5 +1,6 @@
 // main.cpp — трей-программа для elementclient.exe
 //   * F12 — завершает процесс активного окна (освобождает ОЗУ сразу)
+//   * Alt+Ё (можно сменить в трее) — следующее окно игры по кругу в порядке запуска
 //   * F11 — переключает графику: userdata\SystemSettings.ini подменяется шаблоном
 //           SystemSettings_minimal.ini или SystemSettings_usual.ini (лежат рядом)
 //   * раскидывает процессы elementclient.exe по ядрам
@@ -15,6 +16,9 @@
 // и далее раз в 30 с; службы текстового ввода Windows для процесса отключаются.
 // Уведомление о смене графики: своё всплывающее окно (9 положений на выбор), звук через звуковую
 // подсистему Windows (учитывает громкость). Автозапуск — задача планировщика (кнопка в настройках).
+// Плашка окна: логин, ник, время и ресурсы активного окна игры (настройки → «Плашка окна...», по умолчанию выкл).
+// История запусков: pw_tool.hist (запуски окон и пачек, отмены, убийства по F12, окна, пропавшие сами, ручные отметки);
+// окно истории — трей и «Настройки». Событие дописывается в файл сразу (одна запись 64 байта), очистка по размеру и сроку.
 // Запуск аккаунтов: батники (start ElementClient.exe startbypatcher ... user: ... pwd: ...) из папки игры,
 // пачками по N окон с задержкой, из меню в трее (отдельные батники и «все пачки» тоже).
 // Выбор папки игры — своё окно (можно вставить путь). Тема: «Как в системе / Тёмная / Светлая» (меню в трее, окно настроек, сообщения). Тёмные окна и меню
@@ -84,6 +88,9 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define TIMER_SW     51       // таймер секундомера (только пока открыто его окно)
 #define HK_GFX       1
 #define HK_KILL      2        // запасной путь F12: системная горячая клавиша (хук Windows может молча сняться)
+#define HK_NEXT      3        // «следующее окно игры»
+#define ID_NEXT      400      // 400 + номер варианта клавиши (0 — выключено)
+#define NEXT_KEYS    4        // число вариантов
 #define IDC_PATH     100
 #define IDC_BROWSE   101
 #define IDC_TH_SYS   110      // переключатель темы: 110 + номер (0 система, 1 тёмная, 2 светлая)
@@ -91,8 +98,9 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_TH_LIGHT 112
 #define IDC_MSGICON  120
 #define IDC_MSGTEXT  121
-#define TPL_WORDS    560      // размер буфера шаблона окна настроек (слов)
+#define TPL_WORDS    1600     // размер буфера шаблона окна настроек (слов)
 #define IDC_AUTOSTART 130     // кнопка «Добавить в автозапуск» / «Убрать из автозапуска»
+#define IDC_KSET     145      // кнопка «Переключение после F12...» в настройках
 #define IDC_POS      131      // схема расположения уведомлений
 #define IDC_FP_EDIT  140      // окно выбора папки: путь, быстрые кнопки, список
 #define IDC_FP_LIST  141
@@ -102,9 +110,23 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define ID_INFO      6        // строка «Графика: ...» в меню (не нажимается)
 #define ID_STOP      7        // «Остановить запуск»
 #define ID_ALLB      8        // «Запустить все пачки»
+#define ID_RESUME    9        // «Продолжить запуск» (остаток очереди после остановки)
+#define ID_FROM      500      // 500 + позиция в списке «все пачки»: «Запустить начиная с…»
+#define ID_SPAUSE    10       // «Пауза умного запуска»
+#define ID_SCANCEL   11       // «Отменить умный запуск»
+#define ID_HIST      12       // «История запусков...»
+#define ID_KILLALL   13       // «Убить все процессы игры»
 #define ID_BATCH     200      // 200 + номер пачки (0..63)
 #define ID_ONE       300      // 300 + номер записи (0..63): один батник
 #define TIMER_LAUNCH 5        // следующий запуск из очереди
+#define TIMER_TRK    7        // слежение за закрытием окон (только пока есть запущенные из трея окна или идёт сессия)
+#define IDC_MINGFX   133      // галочка «Минимум графики перед запуском» в настройках
+#define IDC_SET_INFO 134      // кнопка «Плашка окна...» в настройках
+#define IDC_MARKS    135      // галочка «Отмечать запущенные и закрытые окна» в настройках
+#define IDC_RESET    136      // поле «Сброс отметок в ЧЧ:ММ»
+#define IDC_SET_HIST 137      // кнопка «История запусков...» в настройках
+#define IDC_EXPAND   138      // галочка «Раскрывать пачки в верхнем меню» в настройках
+#define IDC_EXHINT   139      // серое пояснение под ней
 #define IDC_LAUNCH   132      // кнопка «Запуск аккаунтов...» в настройках
 #define IDC_LA_LIST  150      // окно «Запуск аккаунтов»
 #define IDC_LA_UP    151
@@ -119,11 +141,10 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_LA_CALC  160      // «Авто: по ПК»
 #define IDC_LA_CALC2 161      // «Авто: по нагрузке»
 #define IDC_LA_LOAD  162      // время загрузки одного окна, с
-#define IDC_LA_MEAS  163      // «Замерить...» (секундомер)
+#define IDC_LA_MEAS  163      // «Замерить все параметры...» (мастер замера)
 #define IDC_LA_MEMMB 164      // память окна, МБ
 #define IDC_LA_RESMB 165      // резерв ОЗУ, МБ
 #define IDC_LA_DEMAND 166     // нагрузка окна при загрузке, % ядра
-#define IDC_LA_MEASMEM 167    // «Замер по окнам»
 #define IDC_LA_SEC1  180      // заголовки блоков окна «Запуск аккаунтов» (рисуются сами)
 #define IDC_LA_SEC2  181
 #define IDC_LA_SEC3  182
@@ -137,15 +158,17 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_SW_HINT  170      // окно секундомера
 #define IDC_SW_TIME  171
 #define IDC_SW_GO    172
-#define IDC_MM_HINT  175      // окно замера памяти окон
-#define IDC_MM_N     176
-#define IDC_MM_RUN   177
-#define IDC_MM_STAT  178
-#define IDC_MM_RES   179
-#define IDC_MM_GO    185
 #define IDC_LA_H6    196
 #define IDC_LA_ORDER 197      // строка «Порядок» внизу окна «Запуск аккаунтов» (обычным цветом, не серым)
-#define TIMER_MM     52       // таймер окна замера памяти (только пока оно открыто)
+#define IDC_HI_M1    700      // окно «История запусков»: режимы, фильтры, список, отметка, настройки журнала
+#define IDC_HI_M2    701
+#define IDC_HI_F0    710      // 710..715 — галочки фильтра по типам событий
+#define IDC_HI_PER   716
+#define IDC_HI_LIST  720
+#define IDC_HI_HINT  721
+#define IDC_HI_MARK  722
+#define IDC_HI_KB    723
+#define IDC_HI_DAYS  724
 // Периодическая обрезка рабочего множества. Сразу после старта Windows ещё доинициализирует
 // службы текстового ввода уже ПОСЛЕ первой обрезки, поэтому первый раз чистим через
 // несколько секунд, дальше раз в полминуты.
@@ -168,6 +191,18 @@ static bool      g_trimLong;           // таймер обрезки уже п�
 static bool      g_dlgOpen;            // окно настроек уже открыто
 static int       g_theme;              // 0 — как в системе (по умолчанию), 1 — тёмная, 2 — светлая
 static int       g_toastPos = 8;       // положение уведомлений 0..8 (8 — справа внизу, по умолчанию)
+static int       g_nextKey = 1;        // выбранная клавиша «следующее окно»: 0 выкл, 1 Alt+Ё, 2 Ctrl+Ё, 3 Pause
+static bool      g_nextOn;             // клавиша зарегистрирована
+static bool      g_killSw = true;      // после F12 на окне игры переключать на другое окно (см. KillTargetPrepare)
+static int       g_killMode;           // куда: 0 следующее после убитого, 1 первое по порядку запуска, 2 последнее
+#define KS_CHECKS_DEF 6                      // проверок фокуса после закрытия окна (настройка, 1..KS_CHECKS_MAX)
+#define KS_CHECKS_MAX 20
+#define KS_PAUSE_DEF  25                     // пауза между проверками, мс (настройка, KS_PAUSE_MIN..KS_PAUSE_MAX)
+#define KS_PAUSE_MIN  5
+#define KS_PAUSE_MAX  100
+static int       g_killChecks = KS_CHECKS_DEF;
+static int       g_killPauseMs = KS_PAUSE_DEF;
+static DWORD     g_nextPid;            // окно, на которое переключились в последний раз
 static DWORD     g_lastEvent;
 static DWORD     g_pid[MAX_CLIENTS];   // PID -> индекс ядра (раздача не «плывёт»)
 static unsigned char g_core[MAX_CLIENTS];
@@ -177,6 +212,7 @@ static NOTIFYICONDATAW  g_nid;
 static wchar_t   g_ini[MAX_PATH + 8];
 static wchar_t   g_dir[MAX_PATH];      // папка с игрой
 static wchar_t   g_log[MAX_PATH + 8];  // журнал pw_tool.log рядом с exe
+static wchar_t   g_histPath[MAX_PATH + 8];   // история запусков pw_tool.hist рядом с exe
 static HANDLE    g_mutex;
 static DWORD     g_startTick;
 static bool      g_exiting;            // выход выбран пользователем в меню
@@ -487,7 +523,10 @@ static void MakeSibling(wchar_t* out, const wchar_t* ext) {
 static void InitPaths() {
     MakeSibling(g_ini, L".ini");
     MakeSibling(g_log, L".log");
+    MakeSibling(g_histPath, L".hist");
 }
+
+static int UtoW(wchar_t* out, unsigned v);   // определена ниже, в блоке LOGIC
 
 static void LoadIni() {
     if (!g_ini[0]) { CopyStr(g_dir, DEFAULT_GAME_DIR, MAX_PATH); return; }
@@ -498,6 +537,15 @@ static void LoadIni() {
     if (g_theme < 0 || g_theme > 2) g_theme = 0;
     g_toastPos = (int)GetPrivateProfileIntW(L"main", L"toastpos", 8, g_ini);
     if (g_toastPos < 0 || g_toastPos > 8) g_toastPos = 8;
+    g_nextKey = (int)GetPrivateProfileIntW(L"main", L"nextkey", 1, g_ini);
+    if (g_nextKey < 0 || g_nextKey >= NEXT_KEYS) g_nextKey = 1;
+    g_killSw = GetPrivateProfileIntW(L"main", L"killswitch", 1, g_ini) != 0;
+    g_killMode = (int)GetPrivateProfileIntW(L"main", L"killmode", 0, g_ini);
+    if (g_killMode < 0 || g_killMode > 2) g_killMode = 0;
+    g_killChecks = (int)GetPrivateProfileIntW(L"main", L"killchecks", KS_CHECKS_DEF, g_ini);
+    if (g_killChecks < 1 || g_killChecks > KS_CHECKS_MAX) g_killChecks = KS_CHECKS_DEF;
+    g_killPauseMs = (int)GetPrivateProfileIntW(L"main", L"killpause", KS_PAUSE_DEF, g_ini);
+    if (g_killPauseMs < KS_PAUSE_MIN || g_killPauseMs > KS_PAUSE_MAX) g_killPauseMs = KS_PAUSE_DEF;
     GetPrivateProfileStringW(L"main", L"gamedir", DEFAULT_GAME_DIR, g_dir, MAX_PATH, g_ini);
 }
 
@@ -509,6 +557,16 @@ static void SaveIni() {
     WritePrivateProfileStringW(L"main", L"theme",    g_theme == 1 ? L"1" : (g_theme == 2 ? L"2" : L"0"), g_ini);
     wchar_t tp[2] = { (wchar_t)(L'0' + ((g_toastPos < 0 || g_toastPos > 8) ? 8 : g_toastPos)), 0 };
     WritePrivateProfileStringW(L"main", L"toastpos", tp, g_ini);
+    wchar_t nk[2] = { (wchar_t)(L'0' + ((g_nextKey < 0 || g_nextKey >= NEXT_KEYS) ? 1 : g_nextKey)), 0 };
+    WritePrivateProfileStringW(L"main", L"nextkey", nk, g_ini);
+    WritePrivateProfileStringW(L"main", L"killswitch", g_killSw ? L"1" : L"0", g_ini);
+    wchar_t km[2] = { (wchar_t)(L'0' + ((g_killMode < 0 || g_killMode > 2) ? 0 : g_killMode)), 0 };
+    WritePrivateProfileStringW(L"main", L"killmode", km, g_ini);
+    wchar_t kn[12];
+    UtoW(kn, (unsigned)g_killChecks);
+    WritePrivateProfileStringW(L"main", L"killchecks", kn, g_ini);
+    UtoW(kn, (unsigned)g_killPauseMs);
+    WritePrivateProfileStringW(L"main", L"killpause", kn, g_ini);
 }
 
 static void SaveGameDir() {
@@ -667,6 +725,10 @@ static void LogKill(const char* why, HWND w, DWORD pid, const wchar_t* exe, DWOR
 }
 
 static void RearmHook();
+static void HistLog(int type, int sub, int batch, int cnt, const wchar_t* login, const wchar_t* file);   // история запусков (ниже)
+static void HistKillOther(const wchar_t* exe);
+static void TrkLogin(DWORD pid, wchar_t* out);
+static void TrkKilled(const wchar_t* login);
 
 // Зависшие окна игры (для случая, когда призрак не удалось сопоставить с настоящим окном штатно)
 struct HungGames { RECT ref; bool hasRef; int n; DWORD pid[8]; RECT rc[8]; };
@@ -733,10 +795,20 @@ static void EnableDebugPriv() {
 }
 
 static bool g_lastProtected;   // последний KillPid отказал, потому что процесс системный
+// Переключение на другое окно игры после F12 (настройки): вкл/выкл и куда: 0 — следующее после убитого по порядку запуска,
+// 1 — первое по порядку запуска (самое старое), 2 — последнее (самое новое). Цель выбирается ДО убийства (g_kt*), фокус
+// переносится сразу после TerminateProcess, не дожидаясь смерти процесса.
+static bool      g_kt;                  // цель выбрана
+static HWND      g_ktWnd;
+static DWORD     g_ktPid;
+static void KillTargetPrepare(DWORD killPid, ULONGLONG killBorn);
+static void KillTargetFocus();
+static void KillTargetVerify();
 
 // Завершает процесс; true — TerminateProcess принят. После вызова ждёт до 0,5 с и пишет в журнал результат.
 static bool KillPid(HWND w, DWORD pid) {
     g_lastProtected = false;
+    g_kt = false;
     const DWORD acc = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
     HANDLE h = OpenProcess(acc, FALSE, pid);
     if (!h && GetLastError() == ERROR_ACCESS_DENIED && !g_dbgTried) {
@@ -746,7 +818,18 @@ static bool KillPid(HWND w, DWORD pid) {
     if (!h) { LogKill("cannot open process", w, pid, NULL, GetLastError()); return false; }
     wchar_t name[MAX_PATH];
     bool ok = false;
-    if (!ExeName(h, name)) {
+    wchar_t klog[32];                              // логин убиваемого клиента игры (для истории); 32 = LA_LOGIN_LEN
+    klog[0] = 0;
+    const bool named = ExeName(h, name);
+    const bool game = named && EqNoCase(name, TARGET_EXE);
+    if (game) {
+        TrkLogin(pid, klog);                       // читается ДО завершения процесса
+        FILETIME cr, ex, kr, us;
+        ULONGLONG born = 0;                        // место убиваемого в порядке запуска (у живого процесса)
+        if (GetProcessTimes(h, &cr, &ex, &kr, &us)) born = ((ULONGLONG)cr.dwHighDateTime << 32) | cr.dwLowDateTime;
+        KillTargetPrepare(pid, born);              // цель выбирается заранее, чтобы после убийства не терять время
+    }
+    if (!named) {
         LogKill("unknown process", w, pid, NULL, GetLastError());   // не опознали: не трогаем
     } else if (IsProtectedName(name)) {
         g_lastProtected = true;
@@ -755,9 +838,12 @@ static bool KillPid(HWND w, DWORD pid) {
         LogKill("TerminateProcess failed", w, pid, name, GetLastError());
     } else {
         ok = true;
+        if (g_kt) KillTargetFocus();              // сразу, не дожидаясь смерти процесса: переключение мгновенное
+        const bool dead = WaitForSingleObject(h, 500) == WAIT_OBJECT_0;
+        if (g_kt) KillTargetVerify();             // система при исчезновении окна могла перебить выбор: поправляем
         LogBuf l;
         l.n = 0;
-        if (WaitForSingleObject(h, 500) == WAIT_OBJECT_0) {
+        if (dead) {
             LbAdd(l, "F12: killed pid=");
         } else {
             LbAdd(l, "F12: TerminateProcess accepted but process still alive after 0.5s (stuck in kernel/IO?) pid=");
@@ -766,7 +852,8 @@ static bool KillPid(HWND w, DWORD pid) {
         LbAdd(l, " exe=");
         LbAddW(l, name);
         LogOut(l);
-        RearmHook();                              // ожидание могло задержать ответ хуку
+        if (game) TrkKilled(klog); else HistKillOther(name);   // история; у отслеживаемого окна ставится «проработано»
+        RearmHook();                              // ожидание и запись истории могли задержать ответ хуку
     }
     CloseHandle(h);
     return ok;
@@ -1184,6 +1271,21 @@ static void SetGfxOn(bool on) {
     }
 }
 
+// Ставит графику «минимум» (не переключает: если уже минимум — ничего не копирует). Вызывается перед запуском окон
+// из очереди, если включена галочка «Минимум графики перед запуском». Обратно «обычную» программа не возвращает.
+static bool SetMinGraphics() {
+    EnsureTemplates(g_dir);
+    if (DetectGfx() == 1) return true;
+    wchar_t cur[MAX_PATH], src[MAX_PATH];
+    if (!MakePath(cur, g_dir, F_CUR) || !MakePath(src, g_dir, F_MIN) || !CopyOver(src, cur)) {
+        LogMsg("launch: could not set minimal graphics");
+        return false;
+    }
+    RefreshTip();
+    TrayNotify(NIM_MODIFY);
+    return true;
+}
+
 // ---------- тема оформления ----------
 // Тёмная тема включается только на время показа меню или окна и ничего не держит в памяти:
 // кисти и библиотеки создаются при открытии и освобождаются при закрытии; фоновых потоков, таймеров,
@@ -1274,6 +1376,9 @@ struct DarkCtx {
     HBRUSH bg, edit;
     int sel;                 // выбранная тема в окне настроек
     int pos;                 // выбранное положение уведомлений в окне настроек
+    int mingfx;              // галочка «Минимум графики перед запуском» в окне настроек
+    int marks;               // галочка «Отмечать запущенные и закрытые окна» в окне настроек
+    int expand;              // галочка «Раскрывать пачки в верхнем меню» в окне настроек
     const wchar_t* text;     // текст сообщения
     UINT icon;               // MB_ICONERROR / MB_ICONWARNING / MB_ICONQUESTION
     int ask;                 // 1 — окно с вопросом «Да / Нет»
@@ -1365,14 +1470,15 @@ static void DrawDarkItem(const DRAWITEMSTRUCT* di, const DarkCtx* c) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, CL_TEXT);
 
-    if (di->CtlID >= IDC_TH_SYS && di->CtlID <= IDC_TH_LIGHT) {          // переключатель: скруглённый квадрат
+    const bool theme = di->CtlID >= IDC_TH_SYS && di->CtlID <= IDC_TH_LIGHT;
+    if (theme || di->CtlID == IDC_MINGFX || di->CtlID == IDC_MARKS || di->CtlID == IDC_EXPAND) {                              // переключатель темы или галочка: скруглённый квадрат
         HBRUSH b = CreateSolidBrush(CL_BG);
         FillRect(dc, &rc, b);
         DeleteObject(b);
         const int S = 14;
         int bx = rc.left + 2;
         int by = (rc.top + rc.bottom - S) / 2 + 1;                         // по центру строки текста (+1: буквы визуально чуть ниже)
-        bool on = (int)(di->CtlID - IDC_TH_SYS) == c->sel;
+        bool on = theme ? (int)(di->CtlID - IDC_TH_SYS) == c->sel : (di->CtlID == IDC_MARKS ? c->marks != 0 : di->CtlID == IDC_EXPAND ? c->expand != 0 : c->mingfx != 0);
         HBRUSH fb = CreateSolidBrush(on ? CL_ACCENT : CL_EDIT);
         HPEN pen = CreatePen(PS_SOLID, 1, on ? CL_ACCENT : CL_EDGE_HOT);
         HGDIOBJ ob = SelectObject(dc, fb);
@@ -1919,6 +2025,7 @@ static int  g_lq[MAX_ACC];             // очередь запуска: ном�
 static int  g_lqN, g_lqPos;
 static bool g_lqOn;
 static bool g_asked;                   // предложение добавить найденные батники уже показывалось
+static bool g_minGfx;                  // перед запуском окон сама ставить графику «минимум» (обратно не возвращает)
 
 static int UtoW(wchar_t* out, unsigned v) {
     wchar_t t[12];
@@ -2215,6 +2322,17 @@ static int ReserveForBuild(unsigned build) {
     return build >= WIN11_BUILD ? RESERVE_W11_MB : RESERVE_W10_MB;
 }
 
+// Резерв ОЗУ по замеру (мастер замера, в игре): занято физической памяти минус память окон игры (то, что занимают Windows и
+// ваши программы) плюс запас. Свободная память включает кэш, поэтому «занято» чуть занижено: запас это покрывает.
+#define RESERVE_MARGIN_MB 300
+static int ReserveFromMeasure(unsigned totalMb, unsigned availMb, unsigned gameMb) {
+    unsigned used = totalMb > availMb ? totalMb - availMb : 0;
+    unsigned other = used > gameMb ? used - gameMb : 0;
+    unsigned r = other + RESERVE_MARGIN_MB;
+    if (r > MAX_RESERVE_MB) r = MAX_RESERVE_MB;
+    return (int)r;
+}
+
 // Нагрузка окна при загрузке, % одного ядра: cpu — процессорное время клиента (ядро + пользователь), wall — время от
 // создания его процесса до «Стоп», expect — то же по секундомеру (все в единицах по 100 нс). Если wall и expect заметно
 // расходятся (окно запущено не нами или раньше), замер недостоверен: -1. Итог не ниже MIN_DEMAND_PCT.
@@ -2306,7 +2424,495 @@ static void FitLogins(wchar_t* out, int cap, const wchar_t* prefix, const int* i
     }
     if (added < n) Cat(out, cap, L", …");
 }
+// ---- плашка окна: чистая логика (поля, разбор командной строки, форматы, кольцо замеров, текст о расходе) ----
+#define INFO_LOGIN   1
+#define INFO_ROLE    2
+#define INFO_PWD     4
+#define INFO_START   8
+#define INFO_UPTIME  16
+#define INFO_MEMP    32          // ОЗУ выделенная (PrivateUsage)
+#define INFO_MEMW    64          // ОЗУ физическая (рабочий набор)
+#define INFO_CPU     128
+#define INFO_ALL     255
+#define INFO_DEF     (INFO_LOGIN | INFO_ROLE | INFO_START | INFO_UPTIME)
+#define INFO_CMD     (INFO_LOGIN | INFO_ROLE | INFO_PWD)          // читаются из командной строки процесса, один раз при смене окна
+#define INFO_DYN     (INFO_UPTIME | INFO_MEMP | INFO_MEMW | INFO_CPU)   // меняются со временем: нужен таймер
+#define INFO_EST_KB  300         // предварительная оценка ОЗУ на время показа, КБ (до первого замера)
+#define COST_N       60          // замеры расхода хранятся только за последнюю минуту (раз в секунду)
+
+static unsigned InfoMask(int v) { return (v < 0 || v > INFO_ALL) ? (unsigned)INFO_DEF : (unsigned)v; }
+static bool InfoDyn(unsigned m) { return (m & INFO_DYN) != 0; }
+static bool InfoCmd(unsigned m) { return (m & INFO_CMD) != 0; }
+
+// Значение параметра key (например L"user:") из командной строки: ключ в начале строки или после пробела/табуляции/кавычки,
+// значение до пробела или кавычки (или целиком в кавычках). false — параметра нет. Значение обрезается по cap.
+static bool CmdArg(const wchar_t* s, const wchar_t* key, wchar_t* out, int cap) {
+    out[0] = 0;
+    int kn = lstrlenW(key);
+    for (int i = 0; s[i]; ++i) {
+        if (i > 0 && s[i - 1] != L' ' && s[i - 1] != L'\t' && s[i - 1] != L'"') continue;
+        int j = 0;
+        while (j < kn && s[i + j] && LowerW(s[i + j]) == LowerW(key[j])) ++j;
+        if (j < kn) continue;
+        int p = i + kn, k = 0;
+        bool q = s[p] == L'"';
+        if (q) ++p;
+        while (s[p] && (q ? s[p] != L'"' : (s[p] > L' ' && s[p] != L'"')) && k < cap - 1) out[k++] = s[p++];
+        out[k] = 0;
+        return true;
+    }
+    return false;
+}
+
+// Нагрузка процесса, % одного ядра, за интервал: cpuD — прирост процессорного времени, wallD — прошедшее время (100 нс).
+// Меньше 0,5 с — ещё не считаем (-1).
+static int CpuPctOf(unsigned long long cpuD, unsigned long long wallD) {
+    if (wallD < 5000000ULL) return -1;
+    unsigned long long p = 100ULL * cpuD / wallD;
+    if (p > 9999ULL) p = 9999ULL;
+    return (int)p;
+}
+
+static void Pad2(wchar_t* out, int cap, unsigned v) {
+    wchar_t num[12];
+    if (v < 10) Cat(out, cap, L"0");
+    UtoW(num, v);
+    Cat(out, cap, num);
+}
+
+// «ч:мм:сс» (часы без ограничения 24)
+static void FmtDur(wchar_t* out, int cap, unsigned long long sec) {
+    wchar_t num[12];
+    out[0] = 0;
+    unsigned long long h = sec / 3600ULL;
+    UtoW(num, h > 99999ULL ? 99999u : (unsigned)h);
+    Cat(out, cap, num); Cat(out, cap, L":");
+    Pad2(out, cap, (unsigned)((sec / 60ULL) % 60ULL)); Cat(out, cap, L":");
+    Pad2(out, cap, (unsigned)(sec % 60ULL));
+}
+
+// «чч:мм:сс»
+static void FmtClock(wchar_t* out, int cap, unsigned h, unsigned m, unsigned s) {
+    out[0] = 0;
+    Pad2(out, cap, h % 100); Cat(out, cap, L":");
+    Pad2(out, cap, m % 100); Cat(out, cap, L":");
+    Pad2(out, cap, s % 100);
+}
+
+// v / 10^dec с десятичной запятой: FmtFixed(15, 3) = «0,015»
+static void FmtFixed(wchar_t* out, int cap, unsigned v, int dec) {
+    wchar_t num[12];
+    unsigned p = 1;
+    for (int i = 0; i < dec; ++i) p *= 10;
+    out[0] = 0;
+    UtoW(num, v / p);
+    Cat(out, cap, num);
+    if (dec <= 0) return;
+    Cat(out, cap, L",");
+    unsigned f = v % p;
+    for (int d = dec - 1; d >= 0; --d) {
+        unsigned q = 1;
+        for (int k = 0; k < d; ++k) q *= 10;
+        wchar_t ch[2] = { (wchar_t)(L'0' + (f / q) % 10), 0 };
+        Cat(out, cap, ch);
+    }
+}
+
+// Кольцо замеров расхода плашки (микросекунды на одно обновление): последние COST_N штук, не на диске
+struct CostRing { unsigned us[COST_N]; int n, pos; unsigned mask; };
+
+static void CostReset(CostRing* r, unsigned mask) {
+    for (int i = 0; i < COST_N; ++i) r->us[i] = 0;
+    r->n = 0; r->pos = 0; r->mask = mask;
+}
+
+static void CostAdd(CostRing* r, unsigned us) {
+    r->us[r->pos] = us;
+    r->pos = (r->pos + 1) % COST_N;
+    if (r->n < COST_N) ++r->n;
+}
+
+static unsigned CostAvg(const CostRing* r) {
+    if (r->n <= 0) return 0;
+    unsigned long long s = 0;
+    for (int i = 0; i < r->n; ++i) s += r->us[i];
+    return (unsigned)(s / (unsigned long long)r->n);
+}
+
+// Предварительная оценка времени одного обновления, мкс (пока замеров нет); 0 — таймера нет
+static unsigned InfoEstUs(unsigned m) {
+    if (!InfoDyn(m)) return 0;
+    unsigned u = 80;                                        // обновление строк и перерисовка окна
+    if (m & INFO_UPTIME) u += 20;
+    if (m & (INFO_MEMP | INFO_MEMW)) u += 40;
+    if (m & INFO_CPU) u += 30;
+    return u;
+}
+
+// Текст о расходе функции для окна настроек. Замер учитывается, только если он снят при тех же полях (ring->mask == mask).
+static void InfoCostText(wchar_t* out, int cap, bool on, unsigned mask, const CostRing* ring, unsigned memKb, bool memOk) {
+    wchar_t num[16];
+    out[0] = 0;
+    if (!on) {
+        Cat(out, cap, L"Выключено: окна, подписки на смену окна и таймера нет, ресурсы не расходуются.");
+        return;
+    }
+    if (!InfoDyn(mask)) {
+        Cat(out, cap, L"ЦП: таймера нет, плашка обновляется только при смене окна (в простое 0%). ");
+    } else if (ring->n > 0 && ring->mask == mask) {
+        unsigned us = CostAvg(ring);
+        Cat(out, cap, L"ЦП: ≈ ");
+        FmtFixed(num, 16, us / 10, 3); Cat(out, cap, num);
+        Cat(out, cap, L"% ядра по замеру за последние ");
+        UtoW(num, (unsigned)ring->n); Cat(out, cap, num);
+        Cat(out, cap, L" с (");
+        UtoW(num, us); Cat(out, cap, num);
+        Cat(out, cap, L" мкс на обновление раз в секунду). ");
+    } else {
+        FmtFixed(num, 16, InfoEstUs(mask) / 10, 3);
+        Cat(out, cap, L"ЦП: ≈ "); Cat(out, cap, num);
+        Cat(out, cap, L"% ядра — предварительная оценка, замеров ещё нет. ");
+    }
+    if (memOk) {
+        Cat(out, cap, L"ОЗУ при показе: +");
+        UtoW(num, memKb); Cat(out, cap, num);
+        Cat(out, cap, L" КБ (замер).");
+    } else {
+        Cat(out, cap, L"ОЗУ при показе: ≈ +");
+        UtoW(num, (unsigned)INFO_EST_KB); Cat(out, cap, num);
+        Cat(out, cap, L" КБ (предварительная оценка).");
+    }
+}
+// ---- отметки («галочки»), сброс по времени суток, прогноз оставшегося времени ----
+#define DEF_RESET_MIN   1        // сброс отметок по умолчанию в 00:01 (минут от полуночи)
+#define HIST_N          30       // сколько последних замеров «время на окно» хранится
+#define HIST_MIN_N      5        // меньше замеров — прогноз помечается «мало данных»
+#define DEF_WIN_S       300      // время на окно, пока замеров нет (оценка), с
+#define MIN_SAMPLE_S    3
+#define MAX_SAMPLE_S    1800     // дольше — вас отвлекли: замер не учитывается
+
+static wchar_t g_done[MAX_ACC][LA_FILE_LEN];     // аккаунты, окно которых запущено из трея и уже закрыто (по имени файла)
+static int     g_doneN;
+
+static int DoneFind(const wchar_t* file) {
+    for (int i = 0; i < g_doneN; ++i) if (CmpNoCase(g_done[i], file) == 0) return i;
+    return -1;
+}
+
+static void DonePrune() {                                    // убирает отметки аккаунтов, которых уже нет в списке
+    int k = 0;
+    for (int i = 0; i < g_doneN; ++i) {
+        bool have = false;
+        for (int j = 0; j < g_accN; ++j) if (CmpNoCase(g_acc[j].file, g_done[i]) == 0) { have = true; break; }
+        if (have) { if (k != i) CopyStr(g_done[k], g_done[i], LA_FILE_LEN); ++k; }
+    }
+    g_doneN = k;
+}
+
+static bool DoneAdd(const wchar_t* file) {
+    if (!file[0] || DoneFind(file) >= 0) return false;
+    if (g_doneN >= MAX_ACC) DonePrune();
+    if (g_doneN >= MAX_ACC) return false;
+    CopyStr(g_done[g_doneN++], file, LA_FILE_LEN);
+    return true;
+}
+
+static void DoneClear() { g_doneN = 0; }
+static bool AccDone(int i) { return i >= 0 && i < g_accN && DoneFind(g_acc[i].file) >= 0; }
+static int  AccByFile(const wchar_t* f) {
+    for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].file, f) == 0) return i;
+    return -1;
+}
+
+// Пачка отмечена, когда закрыты окна всех её аккаунтов
+static bool BatchDone(int k) {
+    int m[MAX_ACC];
+    int n = BatchMembers(k, m);
+    if (n == 0) return false;
+    for (int j = 0; j < n; ++j) if (!AccDone(m[j])) return false;
+    return true;
+}
+
+// Номер дня (дней от 1970-01-01) по гражданской дате
+static int DaySerial(int y, int m, int d) {
+    y -= (m <= 2) ? 1 : 0;
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int)doe - 719468;
+}
+
+// Номер дня последнего по расписанию сброса, который уже наступил: сегодняшний, если время сброса прошло, иначе вчерашний
+static int ResetSched(int daySerial, int nowMin, int resetMin) { return nowMin >= resetMin ? daySerial : daySerial - 1; }
+
+// Пора сбрасывать: последний выполненный сброс (last, номер дня) раньше последнего наступившего по расписанию
+static bool ResetDue(int daySerial, int nowMin, int resetMin, int last) { return last < ResetSched(daySerial, nowMin, resetMin); }
+
+// «ЧЧ:ММ» или «Ч:ММ» (разделитель «:» или «.») -> минуты от полуночи; -1 — не время
+static int ParseHM(const wchar_t* s) {
+    int i = 0, h = 0, nh = 0;
+    while (s[i] >= L'0' && s[i] <= L'9' && nh < 2) { h = h * 10 + (s[i] - L'0'); ++i; ++nh; }
+    if (nh == 0 || (s[i] != L':' && s[i] != L'.')) return -1;
+    ++i;
+    int mn = 0, nm = 0;
+    while (s[i] >= L'0' && s[i] <= L'9' && nm < 2) { mn = mn * 10 + (s[i] - L'0'); ++i; ++nm; }
+    if (nm != 2 || s[i] || h > 23 || mn > 59) return -1;
+    return h * 60 + mn;
+}
+
+static void FmtHM(wchar_t* out, int cap, int minutes) {
+    if (minutes < 0 || minutes >= 1440) minutes = 0;
+    out[0] = 0;
+    Pad2(out, cap, (unsigned)(minutes / 60)); Cat(out, cap, L":");
+    Pad2(out, cap, (unsigned)(minutes % 60));
+}
+
+// Последние HIST_N замеров «сколько времени уходит на одно окно» (интервал между закрытиями окон)
+struct Hist { unsigned v[HIST_N]; int n, pos; };
+static Hist g_hist;
+
+static bool HistAdd(Hist* h, unsigned sec) {
+    if (sec < MIN_SAMPLE_S || sec > MAX_SAMPLE_S) return false;
+    h->v[h->pos] = sec;
+    h->pos = (h->pos + 1) % HIST_N;
+    if (h->n < HIST_N) ++h->n;
+    return true;
+}
+
+static unsigned HistAvg(const Hist* h) {
+    if (h->n <= 0) return 0;
+    unsigned long long s = 0;
+    for (int i = 0; i < h->n; ++i) s += h->v[i];
+    return (unsigned)(s / (unsigned long long)h->n);
+}
+
+// Прогноз: avg — среднее время на окно (0 — замеров нет), n — сколько замеров, elapsed — сколько уже идёт текущее окно,
+// remBatch/remSess — сколько окон осталось в текущей пачке и во всей сессии (включая текущее)
+struct Fc { unsigned win, batch, sess; bool few; };
+static void FcCalc(unsigned avg, int n, unsigned elapsed, int remBatch, int remSess, Fc* o) {
+    unsigned a = (n > 0 && avg > 0) ? avg : DEF_WIN_S;
+    o->few = n < HIST_MIN_N;
+    o->win = o->batch = o->sess = 0;
+    if (remSess <= 0) return;
+    if (remBatch > remSess) remBatch = remSess;
+    unsigned w = a > elapsed ? a - elapsed : 0;
+    o->win = w;
+    o->batch = remBatch > 0 ? w + (unsigned)(remBatch - 1) * a : 0;
+    o->sess = w + (unsigned)(remSess - 1) * a;
+}
+// ---- история событий: формат записи, форматирование, фильтры, обрезка по размеру и сроку ----
+// Файл pw_tool.hist: записи по HREC = 64 байта, дописываются в конец (время хранится по местным часам: секунды от 1970-01-01
+// «по настенным часам», чтобы показ и границы суток считались арифметикой без часовых поясов).
+// Запись: 0..3 время, 4 тип, 5 подтип, 6 номер пачки (0 — нет), 7 число (окон/осталось), 8..11 хэш имени батника, 12 метка, 16..63 логин (24 символа).
+#define HE_WIN     1             // окно запущено (подтип 1 — запуск не удался)
+#define HE_QUEUE   2             // начат запуск: 1 пачка, 2 умный запуск, 3 начиная с аккаунта, 4 продолжение
+#define HE_CANCEL  3             // остановка: 1 из меню, 2 пауза умного запуска, 3 отмена умного запуска, 4 прервано (правка списка и т.п.)
+#define HE_KILL    4             // убито по F12 (подтип 1 — не игра, в поле логина имя программы; подтип 2 — «Убить все процессы игры», в числе — сколько убито)
+#define HE_GONE    5             // окно пропало само, без F12 (подтип 1 — не появилось в течение 2 минут)
+#define HE_MARK    6             // ручная отметка «проработано» (подтип 0 — поставлена, 1 — снята)
+#define HE_END     7             // умный запуск завершён
+#define HE_MAX     7
+#define HREC       64
+#define HREC_MARK  0x48
+#define HL_LOGIN   24
+#define HIST_DEF_KB    512
+#define HIST_MIN_KB    32
+#define HIST_MAX_KB    8192
+#define HIST_DEF_DAYS  60
+#define HIST_MAX_DAYS  3650
+#define HF_ALL         63        // все шесть групп фильтра
+
+static_assert(LA_LOGIN_LEN == 32, "KillPid держит логин в wchar_t[32]");
+
+struct HEv { unsigned t; unsigned char type, sub, batch, cnt; unsigned fh; wchar_t login[HL_LOGIN]; };
+
+static unsigned HistHash(const wchar_t* s) {              // хэш имени батника без учёта регистра; 0 — «файла нет»
+    unsigned h = 2166136261u;
+    for (; *s; ++s) { h ^= (unsigned)LowerW(*s) & 0xFFFFu; h *= 16777619u; }
+    return h ? h : 1u;
+}
+
+static void HistPutU32(unsigned char* b, unsigned v) { b[0] = (unsigned char)v; b[1] = (unsigned char)(v >> 8); b[2] = (unsigned char)(v >> 16); b[3] = (unsigned char)(v >> 24); }
+static unsigned HistGetU32(const unsigned char* b) { return (unsigned)b[0] | ((unsigned)b[1] << 8) | ((unsigned)b[2] << 16) | ((unsigned)b[3] << 24); }
+
+static void HistEncode(const HEv& e, unsigned char* b) {
+    HistPutU32(b, e.t);
+    b[4] = e.type; b[5] = e.sub; b[6] = e.batch; b[7] = e.cnt;
+    HistPutU32(b + 8, e.fh);
+    b[12] = HREC_MARK; b[13] = 0; b[14] = 0; b[15] = 0;
+    bool end = false;
+    for (int i = 0; i < HL_LOGIN; ++i) {                  // после конца строки — нули
+        wchar_t c = end ? (wchar_t)0 : e.login[i];
+        if (!c) end = true;
+        b[16 + 2 * i] = (unsigned char)((unsigned)c & 0xFFu);
+        b[17 + 2 * i] = (unsigned char)(((unsigned)c >> 8) & 0xFFu);
+    }
+    b[16 + 2 * (HL_LOGIN - 1)] = 0; b[17 + 2 * (HL_LOGIN - 1)] = 0;   // последний символ — всегда конец строки
+}
+
+static bool HistDecode(const unsigned char* b, HEv* e) {  // false — запись повреждена (метка, тип)
+    if (b[12] != HREC_MARK || b[4] < 1 || b[4] > HE_MAX) return false;
+    e->t = HistGetU32(b);
+    e->type = b[4]; e->sub = b[5]; e->batch = b[6]; e->cnt = b[7];
+    e->fh = HistGetU32(b + 8);
+    for (int i = 0; i < HL_LOGIN; ++i) e->login[i] = (wchar_t)((unsigned)b[16 + 2 * i] | ((unsigned)b[17 + 2 * i] << 8));
+    e->login[HL_LOGIN - 1] = 0;
+    return true;
+}
+
+static unsigned HistTimeOf(const unsigned char* b) { return b[12] == HREC_MARK ? HistGetU32(b) : 0u; }   // 0 — запись повреждена
+
+static void CivilFromDays(int z, int* y, int* m, int* d) {   // обратная к DaySerial
+    z += 719468;
+    int era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned dd = doy - (153 * mp + 2) / 5 + 1;
+    unsigned mm = mp < 10 ? mp + 3 : mp - 9;
+    *y = (int)yoe + era * 400 + (mm <= 2 ? 1 : 0);
+    *m = (int)mm;
+    *d = (int)dd;
+}
+
+static unsigned LocalSecs(int y, int mo, int d, int h, int mi, int s) {
+    int day = DaySerial(y, mo, d);
+    if (day < 0) return 0;
+    return (unsigned)day * 86400u + (unsigned)h * 3600u + (unsigned)mi * 60u + (unsigned)s;
+}
+
+// «ДД.ММ ЧЧ:ММ:СС» (date — с датой, secs — с секундами; без даты и секунд — «ЧЧ:ММ»)
+static void HistFmtStamp(wchar_t* out, int cap, unsigned t, bool date, bool secs) {
+    int y, mo, d;
+    CivilFromDays((int)(t / 86400u), &y, &mo, &d);
+    unsigned sod = t % 86400u;
+    out[0] = 0;
+    if (date) { Pad2(out, cap, (unsigned)d); Cat(out, cap, L"."); Pad2(out, cap, (unsigned)mo); Cat(out, cap, L" "); }
+    Pad2(out, cap, sod / 3600u); Cat(out, cap, L":"); Pad2(out, cap, (sod / 60u) % 60u);
+    if (secs) { Cat(out, cap, L":"); Pad2(out, cap, sod % 60u); }
+}
+
+static const wchar_t* HistTypeName(int type, int sub) {
+    switch (type) {
+    case HE_WIN:    return sub == 1 ? L"Запуск не удался" : L"Окно запущено";
+    case HE_QUEUE:  return sub == 2 ? L"Умный запуск" : sub == 3 ? L"Запуск с аккаунта" : sub == 4 ? L"Запуск продолжен" : L"Пачка запущена";
+    case HE_CANCEL: return sub == 2 ? L"Пауза умного запуска" : sub == 3 ? L"Умный запуск отменён" : sub == 4 ? L"Запуск прерван" : L"Запуск остановлен";
+    case HE_KILL:   return sub == 1 ? L"F12: другой процесс" : sub == 2 ? L"Убиты все окна игры" : L"Убито по F12";
+    case HE_GONE:   return sub == 1 ? L"Окно не появилось" : L"Пропало само";
+    case HE_MARK:   return sub == 1 ? L"Отметка снята" : L"Отмечено вручную";
+    case HE_END:    return L"Умный запуск завершён";
+    }
+    return L"?";
+}
+
+// Строка списка: «время \t событие \t логин \t подробности» (колонки разделяются табуляцией)
+static void HistFmtEvent(wchar_t* out, int cap, const HEv& e) {
+    wchar_t num[12];
+    HistFmtStamp(out, cap, e.t, true, true);
+    Cat(out, cap, L"\t"); Cat(out, cap, HistTypeName(e.type, e.sub));
+    Cat(out, cap, L"\t"); Cat(out, cap, e.login);
+    Cat(out, cap, L"\t");
+    if (e.type == HE_QUEUE) {
+        Cat(out, cap, L"окон: "); UtoW(num, e.cnt); Cat(out, cap, num);
+        if (e.batch) { Cat(out, cap, L", пачка "); UtoW(num, e.batch); Cat(out, cap, num); }
+    } else if (e.type == HE_CANCEL) {
+        Cat(out, cap, L"осталось: "); UtoW(num, e.cnt); Cat(out, cap, num);
+    } else if (e.type == HE_KILL && e.sub == 2) {            // «Убить все процессы игры»: сколько процессов убито
+        Cat(out, cap, L"окон: "); UtoW(num, e.cnt); Cat(out, cap, num);
+    } else if (e.batch) {
+        Cat(out, cap, L"пачка "); UtoW(num, e.batch); Cat(out, cap, num);
+    }
+}
+
+// Группы фильтра: 1 запуск окна, 2 запуск пачки (и конец умного запуска), 4 отмены, 8 убийства F12, 16 пропало само, 32 ручные отметки
+static bool HistFilterOk(unsigned mask, int type) {
+    unsigned bit = type == HE_WIN ? 1u : (type == HE_QUEUE || type == HE_END) ? 2u : type == HE_CANCEL ? 4u
+                 : type == HE_KILL ? 8u : type == HE_GONE ? 16u : type == HE_MARK ? 32u : 0u;
+    return (mask & bit) != 0;
+}
+
+// Начало периода показа: 0 — всё время, 1 — с начала сегодняшних суток, 2 — последние 7 суток
+static unsigned HistPeriodFrom(int period, unsigned nowT) {
+    if (period == 1) return nowT / 86400u * 86400u;
+    if (period == 2) return nowT > 7u * 86400u ? nowT - 7u * 86400u : 0u;
+    return 0;
+}
+
+// Начало «сегодняшнего» периода для статуса аккаунтов: момент последнего сброса отметок по расписанию
+static unsigned HistTodayFrom(unsigned nowT, int resetMin) {
+    int day = (int)(nowT / 86400u), nm = (int)((nowT % 86400u) / 60u);
+    int s = ResetSched(day, nm, resetMin);
+    return s <= 0 ? 0u : (unsigned)s * 86400u + (unsigned)resetMin * 60u;
+}
+
+// Последнее (по порядку записи) событие аккаунта с хэшем fh не раньше sinceT: запуск, убийство, «пропало», ручная отметка; -1 — нет
+static int HistLastFor(const HEv* ev, int n, unsigned fh, unsigned sinceT) {
+    if (!fh) return -1;
+    for (int i = n - 1; i >= 0; --i) {
+        if (ev[i].fh != fh || ev[i].t < sinceT) continue;
+        int ty = ev[i].type;
+        if (ty == HE_WIN || ty == HE_KILL || ty == HE_GONE || ty == HE_MARK) return i;
+    }
+    return -1;
+}
+
+// Статус аккаунта по его последнему событию: «запущено в 14:05»; другой день — с датой
+static void HistFmtStatus(wchar_t* out, int cap, const HEv* e, unsigned nowT) {
+    out[0] = 0;
+    if (!e) { Cat(out, cap, L"не запускался"); return; }
+    const wchar_t* w = e->type == HE_WIN ? (e->sub == 1 ? L"запуск не удался" : L"запущено")
+                     : e->type == HE_KILL ? L"убито по F12"
+                     : e->type == HE_GONE ? (e->sub == 1 ? L"не появилось" : L"пропало само")
+                     : (e->sub == 1 ? L"отметка снята вручную" : L"отмечено вручную");
+    Cat(out, cap, w);
+    Cat(out, cap, L" в ");
+    wchar_t t[16];
+    HistFmtStamp(t, 16, e->t, e->t / 86400u != nowT / 86400u, false);
+    Cat(out, cap, t);
+}
+
+// Очистка: файл > maxKb КБ ужимается до 3/4 лимита (запас, чтобы не переписывать при каждом событии); записи старше срока убираются,
+// но физически — лениво (когда самая старая старше срока + 1/8, не меньше суток): в окне события старше срока и так скрыты
+static unsigned HistTargetRecs(unsigned kb) {
+    unsigned long long r = (unsigned long long)kb * 1024ULL * 3ULL / 4ULL / HREC;
+    return r < 16ULL ? 16u : (unsigned)r;
+}
+static bool HistOverSize(unsigned long long bytes, unsigned kb) { return bytes > (unsigned long long)kb * 1024ULL; }
+static unsigned HistAgeCutoff(unsigned nowT, int days) {
+    unsigned long long span = (unsigned long long)(days < 1 ? 1 : days) * 86400ULL;
+    return nowT > span ? (unsigned)(nowT - span) : 0u;
+}
+static bool HistNeedAge(unsigned oldestT, unsigned nowT, int days) {
+    int slack = days / 8;
+    if (slack < 1) slack = 1;
+    unsigned cut = HistAgeCutoff(nowT, days + slack);
+    return cut > 0 && oldestT < cut;
+}
+// С какой записи (по счёту с 0) оставлять: не раньше первой «свежей» (по сроку) и не больше target записей с конца
+static unsigned HistKeepStart(unsigned n, unsigned target, unsigned firstFresh) {
+    unsigned s = firstFresh > n ? n : firstFresh;
+    if (n > target && n - target > s) s = n - target;
+    return s;
+}
+
+static bool DoneRemove(const wchar_t* file) {
+    int i = DoneFind(file);
+    if (i < 0) return false;
+    for (int j = i; j < g_doneN - 1; ++j) CopyStr(g_done[j], g_done[j + 1], LA_FILE_LEN);
+    --g_doneN;
+    return true;
+}
+
+static int AccByLogin(const wchar_t* login) {
+    if (!login[0]) return -1;
+    for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].login, login) == 0) return i;
+    return -1;
+}
 // <<< LOGIC
+
+static bool g_expandTop;                 // пачки в верхнем меню раскрываются списком аккаунтов (иначе пачка запускается одним щелчком)
 
 static const unsigned LA_BUF = 8192;
 static char g_sbuf[8192];                                   // чтение начала батника (только при просмотре папки)
@@ -2366,6 +2972,8 @@ static void LoadLaunch() {
     g_reserveMb = dres;
     g_demand = DEF_DEMAND_PCT;
     g_asked = false;
+    g_minGfx = false;
+    g_expandTop = false;
     if (!g_ini[0]) return;
     int v = (int)GetPrivateProfileIntW(L"launch", L"perbatch", DEF_PER_BATCH, g_ini);
     g_perBatch = (v >= 1 && v <= MAX_BATCH_N) ? v : DEF_PER_BATCH;
@@ -2380,6 +2988,8 @@ static void LoadLaunch() {
     v = (int)GetPrivateProfileIntW(L"launch", L"demand", DEF_DEMAND_PCT, g_ini);
     g_demand = (v >= MIN_DEMAND_PCT && v <= MAX_DEMAND_PCT) ? v : DEF_DEMAND_PCT;
     g_asked = GetPrivateProfileIntW(L"launch", L"asked", 0, g_ini) != 0;
+    g_minGfx = GetPrivateProfileIntW(L"launch", L"mingfx", 0, g_ini) != 0;
+    g_expandTop = GetPrivateProfileIntW(L"launch", L"expandtop", 0, g_ini) != 0;
     int cnt = (int)GetPrivateProfileIntW(L"launch", L"count", 0, g_ini);
     if (cnt > MAX_ACC) cnt = MAX_ACC;
     wchar_t key[12], val[LA_LBL];
@@ -2420,6 +3030,8 @@ static void SaveLaunch() {
     WritePrivateProfileStringW(L"launch", L"demand", num, g_ini);
     WritePrivateProfileStringW(L"launch", L"parmax", NULL, g_ini);       // старый ключ (потолок параллельной загрузки) больше не используется
     WritePrivateProfileStringW(L"launch", L"asked", g_asked ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"launch", L"mingfx", g_minGfx ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"launch", L"expandtop", g_expandTop ? L"1" : L"0", g_ini);
     UtoW(num, (unsigned)g_accN);
     WritePrivateProfileStringW(L"launch", L"count", num, g_ini);
     for (int i = 0; i < g_accN; ++i) {
@@ -2437,6 +3049,250 @@ static void SaveLaunch() {
         else
             WritePrivateProfileStringW(L"launch", key, NULL, g_ini);
     }
+}
+
+// ---------- отметки: настройки, список закрытых окон, статистика (pw_tool.ini) ----------
+static bool g_marksOn = true;                  // отмечать галочками пачки и аккаунты, чьи окна запущены из трея и закрыты
+static int  g_resetMin = DEF_RESET_MIN;        // время суточного сброса отметок, минут от полуночи
+static int  g_lastReset;                       // номер дня последнего выполненного сброса (0 — ещё не было)
+
+static void SaveMarksIni() {
+    if (!g_ini[0]) return;
+    wchar_t n[12];
+    WritePrivateProfileStringW(L"marks", L"on", g_marksOn ? L"1" : L"0", g_ini);
+    UtoW(n, (unsigned)g_resetMin);
+    WritePrivateProfileStringW(L"marks", L"resetmin", n, g_ini);
+    UtoW(n, (unsigned)(g_lastReset < 0 ? 0 : g_lastReset));
+    WritePrivateProfileStringW(L"marks", L"lastreset", n, g_ini);
+}
+
+static void SaveDoneIni() {
+    if (!g_ini[0]) return;
+    wchar_t key[12], num[12];
+    int old = (int)GetPrivateProfileIntW(L"marks", L"count", 0, g_ini);
+    if (old > MAX_ACC) old = MAX_ACC;
+    UtoW(num, (unsigned)g_doneN);
+    WritePrivateProfileStringW(L"marks", L"count", num, g_ini);
+    for (int i = 0; i < g_doneN; ++i) {
+        KeyNum(key, L'f', i + 1);
+        WritePrivateProfileStringW(L"marks", key, g_done[i], g_ini);
+    }
+    for (int i = g_doneN; i < old; ++i) {
+        KeyNum(key, L'f', i + 1);
+        WritePrivateProfileStringW(L"marks", key, NULL, g_ini);
+    }
+}
+
+static void SaveHistSlot(int slot) {             // записывает один замер и положение кольца
+    if (!g_ini[0] || slot < 0 || slot >= HIST_N) return;
+    wchar_t key[12], num[12];
+    KeyNum(key, L'w', slot + 1);
+    UtoW(num, g_hist.v[slot]);
+    WritePrivateProfileStringW(L"stats", key, num, g_ini);
+    UtoW(num, (unsigned)g_hist.n);
+    WritePrivateProfileStringW(L"stats", L"n", num, g_ini);
+    UtoW(num, (unsigned)g_hist.pos);
+    WritePrivateProfileStringW(L"stats", L"pos", num, g_ini);
+}
+
+static void LoadMarksIni() {
+    g_marksOn = true;
+    g_resetMin = DEF_RESET_MIN;
+    g_lastReset = 0;
+    DoneClear();
+    g_hist.n = 0;
+    g_hist.pos = 0;
+    if (!g_ini[0]) return;
+    g_marksOn = GetPrivateProfileIntW(L"marks", L"on", 1, g_ini) != 0;
+    int v = (int)GetPrivateProfileIntW(L"marks", L"resetmin", DEF_RESET_MIN, g_ini);
+    g_resetMin = (v >= 0 && v < 1440) ? v : DEF_RESET_MIN;
+    g_lastReset = (int)GetPrivateProfileIntW(L"marks", L"lastreset", 0, g_ini);
+    if (g_lastReset < 0) g_lastReset = 0;
+    int cnt = (int)GetPrivateProfileIntW(L"marks", L"count", 0, g_ini);
+    if (cnt > MAX_ACC) cnt = MAX_ACC;
+    wchar_t key[12], val[LA_FILE_LEN];
+    for (int i = 1; i <= cnt; ++i) {
+        KeyNum(key, L'f', i);
+        GetPrivateProfileStringW(L"marks", key, L"", val, LA_FILE_LEN, g_ini);
+        if (IsBatName(val)) DoneAdd(val);
+    }
+    v = (int)GetPrivateProfileIntW(L"stats", L"n", 0, g_ini);
+    g_hist.n = (v >= 0 && v <= HIST_N) ? v : 0;
+    v = (int)GetPrivateProfileIntW(L"stats", L"pos", 0, g_ini);
+    g_hist.pos = (v >= 0 && v < HIST_N) ? v : 0;
+    for (int k = 0; k < HIST_N; ++k) {
+        KeyNum(key, L'w', k + 1);
+        unsigned u = GetPrivateProfileIntW(L"stats", key, 0, g_ini);
+        g_hist.v[k] = (u >= MIN_SAMPLE_S && u <= MAX_SAMPLE_S) ? u : 0;
+    }
+    int good = 0;
+    for (int k = 0; k < g_hist.n; ++k) if (g_hist.v[k]) ++good;
+    if (good != g_hist.n) { g_hist.n = 0; g_hist.pos = 0; }      // повреждённая статистика: начинаем заново
+}
+
+// ---------- история запусков: файл pw_tool.hist ----------
+// Событие дописывается сразу одной записью в 64 байта (WriteFile без принудительного сброса на диск; событий десятки в день,
+// износ диска ничтожен). Откладывать запись нельзя: при сбое или отключении питания именно последние события и нужны.
+// Очистка: когда файл перерос лимит (флаг при записи) или раз в сутки (проверка при обрезке памяти, раз в 30 с без обращений
+// к диску): свежий хвост копируется во временный файл, который атомарно подменяет основной. Отдельного таймера нет.
+// Читается файл только при открытии окна истории и при очистке; в простое ничего не занимает.
+static int  g_histKb = HIST_DEF_KB, g_histDays = HIST_DEF_DAYS;
+static bool g_histCompact, g_histErr;
+static int  g_histDay;                                       // сутки последней проверки сроков (0 — ещё не проверяли)
+static unsigned char g_hbuf[HREC * 64];                      // кусок файла при чтении/копировании (64 записи)
+
+static unsigned NowLocalSec() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return LocalSecs(st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
+static void HistLog(int type, int sub, int batch, int cnt, const wchar_t* login, const wchar_t* file) {
+    if (!g_histPath[0]) return;
+    HEv e;
+    e.t = NowLocalSec();
+    e.type = (unsigned char)type;
+    e.sub = (unsigned char)sub;
+    e.batch = (unsigned char)(batch < 0 ? 0 : batch > 255 ? 255 : batch);
+    e.cnt = (unsigned char)(cnt < 0 ? 0 : cnt > 255 ? 255 : cnt);
+    e.fh = file ? HistHash(file) : 0u;
+    CopyStr(e.login, login ? login : L"", HL_LOGIN);
+    unsigned char b[HREC];
+    HistEncode(e, b);
+    HANDLE h = CreateFileW(g_histPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    bool ok = false;
+    DWORD pos = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD sz = GetFileSize(h, NULL);
+        if (sz != INVALID_FILE_SIZE) {
+            pos = sz - sz % HREC;                            // обрезанный сбоем хвост перезаписывается
+            DWORD w = 0;
+            ok = SetFilePointer(h, (LONG)pos, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+                 WriteFile(h, b, HREC, &w, NULL) && w == HREC;
+        }
+        CloseHandle(h);
+    }
+    if (!ok) {
+        if (!g_histErr) { g_histErr = true; LogMsg("history: cannot write pw_tool.hist"); }
+    } else if (HistOverSize((unsigned long long)pos + HREC, (unsigned)g_histKb)) {
+        g_histCompact = true;                                // ужмём при ближайшей обрезке памяти, не прямо сейчас
+    }
+}
+
+static void HistKillOther(const wchar_t* exe) { HistLog(HE_KILL, 1, 0, 0, exe, NULL); }
+
+static void HistGone(int sub, const wchar_t* login, const wchar_t* file) {
+    int a = AccByFile(file);
+    HistLog(HE_GONE, sub, a >= 0 ? BatchOfIdx(a) + 1 : 0, 0, login, file);
+}
+
+// Последние (не старше срока хранения) события, не более cap, по порядку записи; возвращает число
+static int HistLoad(HEv* out, int cap) {
+    if (!g_histPath[0] || cap <= 0) return 0;
+    HANDLE h = CreateFileW(g_histPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int cnt = 0;
+    DWORD sz = GetFileSize(h, NULL);
+    if (sz != INVALID_FILE_SIZE) {
+        const unsigned n = sz / HREC, first = n > (unsigned)cap ? n - (unsigned)cap : 0u;
+        const unsigned minT = HistAgeCutoff(NowLocalSec(), g_histDays);
+        unsigned left = n - first;
+        if (SetFilePointer(h, (LONG)(first * HREC), NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
+            while (left > 0 && cnt < cap) {
+                DWORD want = left > 64 ? 64 : left, got = 0;
+                if (!ReadFile(h, g_hbuf, want * HREC, &got, NULL) || got < HREC) break;
+                unsigned rec = got / HREC;
+                for (unsigned k = 0; k < rec && cnt < cap; ++k)
+                    if (HistDecode(g_hbuf + k * HREC, &out[cnt]) && out[cnt].t >= minT) ++cnt;
+                left -= rec;
+            }
+        }
+    }
+    CloseHandle(h);
+    return cnt;
+}
+
+// Очистка по размеру и сроку: оставляет свежий хвост, не больше 3/4 лимита. Копия во временный файл + атомарная подмена.
+static void HistMaintain() {
+    g_histCompact = false;
+    if (!g_histPath[0]) return;
+    HANDLE h = CreateFileW(g_histPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD sz = GetFileSize(h, NULL), got = 0;
+    if (sz == INVALID_FILE_SIZE || sz < HREC) { CloseHandle(h); return; }
+    const unsigned n = sz / HREC, nowT = NowLocalSec();
+    unsigned oldest = 0;
+    if (ReadFile(h, g_hbuf, HREC, &got, NULL) && got == HREC) oldest = HistTimeOf(g_hbuf);
+    if (!HistOverSize(sz, (unsigned)g_histKb) && !(oldest && HistNeedAge(oldest, nowT, g_histDays))) { CloseHandle(h); return; }
+    const unsigned cutoff = HistAgeCutoff(nowT, g_histDays);
+    unsigned fresh = n, idx = 0;                             // первая запись не старше срока
+    SetFilePointer(h, 0, NULL, FILE_BEGIN);
+    while (idx < n && fresh == n) {
+        DWORD want = (n - idx) > 64 ? 64 : (n - idx);
+        if (!ReadFile(h, g_hbuf, want * HREC, &got, NULL) || got < HREC) break;
+        unsigned rec = got / HREC;
+        for (unsigned k = 0; k < rec; ++k) if (HistTimeOf(g_hbuf + k * HREC) >= cutoff) { fresh = idx + k; break; }
+        idx += rec;
+    }
+    if (fresh == n && idx < n) fresh = 0;                    // не смогли прочитать: по сроку ничего не отбрасываем
+    const unsigned start = HistKeepStart(n, HistTargetRecs((unsigned)g_histKb), fresh);
+    bool ok = true;
+    if (start > 0) {
+        wchar_t tmp[MAX_PATH + 8];
+        CopyStr(tmp, g_histPath, MAX_PATH + 8);
+        Cat(tmp, MAX_PATH + 8, L".tmp");
+        HANDLE o = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        ok = o != INVALID_HANDLE_VALUE;
+        if (ok) {
+            ok = SetFilePointer(h, (LONG)(start * HREC), NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER;
+            unsigned left = n - start;
+            while (ok && left > 0) {
+                DWORD want = left > 64 ? 64 : left, w = 0;
+                if (!ReadFile(h, g_hbuf, want * HREC, &got, NULL) || got < HREC) { ok = false; break; }
+                DWORD rec = got / HREC;
+                ok = WriteFile(o, g_hbuf, rec * HREC, &w, NULL) && w == rec * HREC;
+                left -= rec;
+            }
+            CloseHandle(o);
+        }
+        CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+        if (ok) ok = MoveFileExW(tmp, g_histPath, MOVEFILE_REPLACE_EXISTING) != 0;
+        if (!ok) DeleteFileW(tmp);
+        LogBuf l;
+        l.n = 0;
+        LbAdd(l, ok ? "history: trimmed, kept " : "history: trim failed, records ");
+        LbAddNum(l, ok ? n - start : n, false);
+        LogOut(l);
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
+// Вызывается при обрезке памяти (раз в 30 с): без обращений к диску, пока не пора (файл перерос лимит или сменились сутки)
+static void HistTick() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int day = DaySerial(st.wYear, st.wMonth, st.wDay);
+    if (g_histCompact || g_histDay != day) { g_histDay = day; HistMaintain(); }
+}
+
+static void LoadHistIni() {
+    g_histKb = HIST_DEF_KB;
+    g_histDays = HIST_DEF_DAYS;
+    if (!g_ini[0]) return;
+    int v = (int)GetPrivateProfileIntW(L"hist", L"kb", HIST_DEF_KB, g_ini);
+    g_histKb = (v >= HIST_MIN_KB && v <= HIST_MAX_KB) ? v : HIST_DEF_KB;
+    v = (int)GetPrivateProfileIntW(L"hist", L"days", HIST_DEF_DAYS, g_ini);
+    g_histDays = (v >= 1 && v <= HIST_MAX_DAYS) ? v : HIST_DEF_DAYS;
+}
+
+static void SaveHistIni() {
+    if (!g_ini[0]) return;
+    wchar_t n[12];
+    UtoW(n, (unsigned)g_histKb);
+    WritePrivateProfileStringW(L"hist", L"kb", n, g_ini);
+    UtoW(n, (unsigned)g_histDays);
+    WritePrivateProfileStringW(L"hist", L"days", n, g_ini);
 }
 
 // ---------- запуск ----------
@@ -2469,6 +3325,7 @@ static bool LaunchBat(int i) {
     } else {
         err = ERROR_BAD_PATHNAME;
     }
+    if (i >= 0 && i < g_accN) HistLog(HE_WIN, ok ? 0 : 1, BatchOfIdx(i) + 1, 0, g_acc[i].login, g_acc[i].file);
     if (!ok) {
         LogBuf l;
         l.n = 0;
@@ -2481,8 +3338,16 @@ static bool LaunchBat(int i) {
     return ok;
 }
 
+static void TrkLaunched(int i);          // слежение за окном запущенного аккаунта (ниже, после плашки)
+static void SessCancel(bool say);        // отмена умного запуска (ниже)
+static void SessSave();
+static int  g_sess;                      // умный запуск: 0 нет, 1 идёт, 2 на паузе
+
 static DWORD g_lqNextAt, g_lqLast;     // когда можно запускать следующее окно; когда запущено последнее
 static bool  g_lqLimit, g_lqBlocked;   // очередь «все пачки» (ограничение открытых окон); очередь ждёт условий
+static int   g_rs[MAX_ACC], g_rsN;     // остаток очереди после остановки из меню (g_rsN = 0 — продолжать нечего)
+static bool  g_rsLimit;                // у остановленной очереди было ограничение открытых окон
+static int   g_hcSub;                  // причина остановки для истории: 2 пауза, 3 отмена умного запуска; 0 — по умолчанию (из меню / прервано)
 
 static int CountClients() {
     DWORD p[MAX_CLIENTS];
@@ -2490,8 +3355,16 @@ static int CountClients() {
     return n < 0 ? 0 : n;
 }
 
-static void LaunchStop(bool say) {
+static void LaunchStop(bool say) {                          // say = true: остановка из меню, остаток очереди запоминается
     bool was = g_lqOn;
+    if (was && g_lqPos < g_lqN) HistLog(HE_CANCEL, g_hcSub ? g_hcSub : (say ? 1 : 4), 0, g_lqN - g_lqPos, NULL, NULL);   // история: сколько не запущено
+    g_hcSub = 0;
+    g_rsN = 0;
+    if (was && say && g_lqPos < g_lqN) {
+        for (int k = g_lqPos; k < g_lqN; ++k) g_rs[k - g_lqPos] = g_lq[k];
+        g_rsN = g_lqN - g_lqPos;
+        g_rsLimit = g_lqLimit;
+    }
     KillTimer(g_hwnd, TIMER_LAUNCH);
     g_lqOn = false;
     g_lqLimit = false;
@@ -2524,17 +3397,18 @@ static void LaunchStep() {
     }
     g_lqBlocked = false;
     int i = g_lq[g_lqPos++];
-    if (!LaunchBat(i)) ShowToast(L"Не удалось запустить батник (см. pw_tool.log)");
+    if (!LaunchBat(i)) ShowToast(L"Не удалось запустить батник (см. pw_tool.log)"); else TrkLaunched(i);
     g_lqLast = now;
     g_lqNextAt = now + (DWORD)g_delay * 1000u;
     if (g_lqPos >= g_lqN) { KillTimer(g_hwnd, TIMER_LAUNCH); g_lqOn = false; g_lqBlocked = false; }
     RearmHook();                                            // запуск процесса мог задержать ответ хуку: ставим хук заново
 }
 
-static void LaunchStart(const int* idx, int n, bool limitOpen) {
+static void LaunchStart(const int* idx, int n, bool limitOpen, int kind = 0, int kbatch = 0) {   // kind для истории: 1 пачка, 2 умный запуск, 3 начиная с, 4 продолжение
     if (n <= 0) return;
     if (g_lqOn) { ShowToast(L"Запуск уже идёт: дождитесь конца или остановите его в меню"); return; }
     if (n > MAX_ACC) n = MAX_ACC;
+    g_rsN = 0;                                              // новая очередь заменяет запомненный остаток
     for (int i = 0; i < n; ++i) g_lq[i] = idx[i];
     g_lqN = n;
     g_lqPos = 0;
@@ -2542,6 +3416,8 @@ static void LaunchStart(const int* idx, int n, bool limitOpen) {
     g_lqLimit = limitOpen;
     g_lqBlocked = false;
     g_lqNextAt = GetTickCount();
+    if (kind) HistLog(HE_QUEUE, kind, kbatch, n, (g_lq[0] >= 0 && g_lq[0] < g_accN) ? g_acc[g_lq[0]].login : L"", NULL);
+    bool gfxBad = g_minGfx && !SetMinGraphics();             // «минимум» ставится один раз до первого окна
     wchar_t t[96], num[12];
     t[0] = 0;
     Cat(t, 96, L"Запуск окон: ");
@@ -2558,6 +3434,7 @@ static void LaunchStart(const int* idx, int n, bool limitOpen) {
         UtoW(num, (unsigned)g_perBatch);
         Cat(t, 96, num);
     }
+    if (gfxBad) Cat(t, 96, L"; графику поставить не удалось");
     ShowToast(t);
     SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);
     LaunchStep();                                           // первое окно сразу (если хватает ОЗУ), остальные по таймеру
@@ -2565,16 +3442,33 @@ static void LaunchStart(const int* idx, int n, bool limitOpen) {
 
 static void LaunchBatch(int k) {
     int idx[MAX_ACC];
-    LaunchStart(idx, BatchMembers(k, idx), false);
+    LaunchStart(idx, BatchMembers(k, idx), false, 1, k + 1);
 }
 
 static void LaunchAll() {
     int idx[MAX_ACC];
-    LaunchStart(idx, AllBatchIdx(idx), true);                // все пачки подряд: одновременно открыто не больше размера пачки
+    LaunchStart(idx, AllBatchIdx(idx), true, 2);                // все пачки подряд: одновременно открыто не больше размера пачки
 }
 
 static void LaunchOne(int i) {
     if (i >= 0 && i < g_accN) LaunchStart(&i, 1, false);
+}
+
+// Продолжает остановленную очередь с первого не запущенного аккаунта (тот же режим: с ограничением открытых окон или без)
+static void LaunchResume() {
+    int idx[MAX_ACC];
+    int n = g_rsN;
+    if (n <= 0 || n > MAX_ACC) return;
+    for (int i = 0; i < n; ++i) idx[i] = g_rs[i];
+    LaunchStart(idx, n, g_rsLimit, 4);
+}
+
+// «Все пачки» начиная с позиции pos списка (позиции — как в AllBatchIdx): остальные аккаунты подряд, открыто не больше размера пачки
+static void LaunchFrom(int pos) {
+    int idx[MAX_ACC];
+    int n = AllBatchIdx(idx);
+    if (pos < 0 || pos >= n) return;
+    LaunchStart(idx + pos, n - pos, true, 3);
 }
 
 // ---------- подбор числа окон и задержки ----------
@@ -2667,20 +3561,23 @@ static void CalcPlan(bool byLoad, int loadS, int clientMb, int reserveMb, int de
     RearmHook();                                            // замер блокировал поток на 0,3 с
 }
 
-// ---------- замер памяти окон игры ----------
+// ---------- замер окон игры ----------
 // Память окна — PrivateUsage (выделенная процессу память: столбец «Выделенная память» в Диспетчере задач); как оценка
-// «сколько окон влезет» она с запасом. Резерв ОЗУ НЕ замеряется (см. ReserveForBuild): он зависел бы от того, что запущено
-// в момент замера, а «По ПК» должен давать одинаковый результат на одном железе.
+// «сколько окон влезет» она с запасом. Резерв ОЗУ = занято физической памяти минус окна игры (ReserveFromMeasure); замеряется
+// в мастере, когда окно уже в игре. Значение по умолчанию задаёт версия Windows (ReserveForBuild); замер его уточняет, и
+// дальше «По ПК» считает по сохранённому числу, а не по текущей загрузке.
 // Нагрузка на ЦП при загрузке (только секундомер, ровно одно окно): процессорное время клиента ÷ время от создания
 // его процесса до «Стоп». Это загрузка без ваших действий — при условии, что «Стоп» нажат сразу на экране выбора сервера.
 struct PwPmc { DWORD cb, faults; SIZE_T peakWs, ws, qpp, qp, qpnp, qnp, pagefile, peakPagefile, priv; };   // PROCESS_MEMORY_COUNTERS_EX
 typedef BOOL (WINAPI *GetPmiFn)(HANDLE, PwPmc*, DWORD);
 
 // n — окон измерено (0 — ничего); clientMb — средняя память окна; demandPct: -1 — не замерено; wallMs — интервал, по которому считалась нагрузка
-struct Meas { int n, clientMb, demandPct, wallMs; };
+struct Meas { int n, clientMb, demandPct, wallMs, resMb, reserveMb, n1; };   // resMb — сколько физической памяти заняли окна игры
+
+static void MeasZero(Meas* m) { m->n = 0; m->clientMb = 0; m->demandPct = -1; m->wallMs = 0; m->resMb = 0; m->reserveMb = -1; m->n1 = 0; }
 
 static void MeasureClients(Meas* m, bool wantDemand, unsigned expectMs) {
-    m->n = 0; m->clientMb = 0; m->demandPct = -1; m->wallMs = 0;
+    MeasZero(m);
     HMODULE k = GetModuleHandleW(L"kernel32.dll");
     GetPmiFn gp = k ? reinterpret_cast<GetPmiFn>(Proc(k, "K32GetProcessMemoryInfo")) : NULL;
     if (!gp) return;
@@ -2689,7 +3586,7 @@ static void MeasureClients(Meas* m, bool wantDemand, unsigned expectMs) {
     if (cnt <= 0) return;
     FILETIME nowFt;
     GetSystemTimeAsFileTime(&nowFt);
-    ULONGLONG sumPriv = 0;
+    ULONGLONG sumPriv = 0, sumRes = 0;
     int ok = 0;
     for (int i = 0; i < cnt; ++i) {
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
@@ -2699,6 +3596,7 @@ static void MeasureClients(Meas* m, bool wantDemand, unsigned expectMs) {
         pc.priv = 0;
         if (gp(h, &pc, sizeof(pc)) && pc.priv) {
             sumPriv += pc.priv;
+            sumRes += (pc.ws < pc.priv) ? pc.ws : pc.priv;        // физически занято окном
             ++ok;
             if (wantDemand && cnt == 1) {
                 FILETIME cr, ex, kr, us;
@@ -2713,26 +3611,35 @@ static void MeasureClients(Meas* m, bool wantDemand, unsigned expectMs) {
     }
     if (!ok) return;
     m->n = ok;
+    m->resMb = (int)(sumRes >> 20);
     unsigned avg = (unsigned)((sumPriv / (ULONGLONG)ok) >> 20);
     m->clientMb = avg < MIN_CLIENT_MB ? MIN_CLIENT_MB : (avg > MAX_CLIENT_MB ? MAX_CLIENT_MB : (int)avg);
 }
 
-// ---------- секундомер: замер времени и нагрузки загрузки одного окна ----------
-// Окно поверх всех: «Запустить» открывает выбранный аккаунт и включает отсчёт, «Стоп» — когда появился первый экран, где нужно
-// ваше действие (выбор сервера). Измеряется только загрузка: от запуска окна до «Стоп», без ваших действий в игре.
+// ---------- мастер замера: время и нагрузка загрузки, память окна, резерв ОЗУ ----------
+// Одно окно, три шага: «Запустить и начать» (аккаунт запускается сам, идёт отсчёт) -> «Стоп» на выборе сервера (время и нагрузка
+// окна на ЦП) -> вы доходите до игры и жмёте «Я в игре» (память окна и резерв ОЗУ) -> «Принять всё». Число окон не выбирается:
+// нужно ровно одно, то самое, что запущено мастером.
 struct SwCtx {
     DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
-    int state;                 // 0 — ждём запуска, 1 — идёт отсчёт, 2 — остановлен
+    int state;                 // 0 — ждём запуска, 1 — идёт отсчёт, 2 — ждём «Я в игре», 3 — всё замерено
     DWORD t0, el;              // начало и прошедшее время, мс
     int acc;                   // какой аккаунт запускаем
     int result;                // результат, с
-    Meas meas;                 // замер нагрузки на ЦП, сделанный при «Стоп»
+    Meas m1;                   // при «Стоп»: нагрузка на ЦП
+    Meas m2;                   // при «Я в игре»: память окна
+    Meas out;                  // итог для вызывающего
 };
 
 static void SwShow(HWND d, const SwCtx* c) {
     wchar_t t[24];
     FmtTime(t, 24, (unsigned)c->el);
     SetDlgItemTextW(d, IDC_SW_TIME, t);
+}
+
+static void SwButtons(HWND d) {
+    InvalidateRect(GetDlgItem(d, IDC_SW_GO), NULL, TRUE);
+    InvalidateRect(GetDlgItem(d, IDOK), NULL, TRUE);
 }
 
 static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
@@ -2745,14 +3652,13 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         SetWindowPos(d, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         wchar_t t[700];
         t[0] = 0;
-        Cat(t, 700, L"Аккаунт: ");
+        Cat(t, 700, L"Замер всё сделает сам: запустит аккаунт «");
         Cat(t, 700, g_acc[c->acc].login);
-        Cat(t, 700, L"\nВажно: закройте все окна игры и тяжёлые программы (браузер, видео, загрузки): их нагрузка попадёт в замер. "
-                    L"Нажмите «Запустить»: откроется этот аккаунт и пойдёт отсчёт. "
-                    L"Нажмите «Стоп» сразу, как появится выбор сервера (первое место, где нужно ваше действие). "
-                    L"Пока идёт отсчёт, ничего не делайте в окне: замеряются время загрузки и нагрузка окна на процессор.");
+        Cat(t, 700, L"», засечёт время загрузки и нагрузку окна на процессор, а в игре — память окна и резерв ОЗУ. "
+                    L"Окна открывать и считать ничего не нужно.\n"
+                    L"Перед началом закройте окна игры и тяжёлые программы (видео, загрузки): их нагрузка попадёт в замер. "
+                    L"Нажмите «Запустить и начать».");
         SetDlgItemTextW(d, IDC_SW_HINT, t);
-        FitTextCtl(d, IDC_SW_HINT, 24);
         return TRUE;
     }
     if (c && DarkColors(d, m, w, &res)) return res;
@@ -2772,6 +3678,10 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         switch (LOWORD(w)) {
         case IDC_SW_GO:
             if (c->state == 0) {
+                if (CountClients() > 0 &&
+                    !ShowMsgEx(d, L"Окна игры уже открыты: время и нагрузка замерятся неточно, а запуск того же аккаунта может "
+                                  L"выбросить вас из игры. Всё равно начать?", MB_ICONQUESTION, true))
+                    return TRUE;
                 if (!LaunchBat(c->acc)) {
                     ShowMsg(d, L"Не удалось запустить батник (см. pw_tool.log).", MB_ICONERROR);
                     return TRUE;
@@ -2782,28 +3692,62 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
                 c->state = 1;
                 SetTimer(d, TIMER_SW, 100, NULL);
                 SetDlgItemTextW(d, IDC_SW_GO, L"Стоп: выбор сервера");
+                SetDlgItemTextW(d, IDC_SW_HINT, L"Идёт отсчёт. Ничего не делайте в окне игры. "
+                                                L"Нажмите «Стоп» сразу, как появится выбор сервера (первое место, где нужно ваше действие).");
             } else if (c->state == 1) {
                 c->el = GetTickCount() - c->t0;
                 c->state = 2;
                 KillTimer(d, TIMER_SW);
-                MeasureClients(&c->meas, true, (unsigned)c->el);   // нагрузка на ЦП за время загрузки (память здесь не берём: она ещё мала)
+                MeasureClients(&c->m1, true, (unsigned)c->el);       // нагрузка на ЦП за время загрузки
                 SwShow(d, c);
-                wchar_t t[40];
+                SetDlgItemTextW(d, IDC_SW_GO, L"Я в игре: замерить");
+                SetDlgItemTextW(d, IDC_SW_HINT,
+                    L"Время загрузки замерено. Теперь войдите в игру: выберите сервер и персонажа, дождитесь игрового мира и "
+                    L"подождите ещё около 30 секунд: на входе памяти меньше, чем в игре.\n"
+                    L"Если вы обычно играете с открытыми браузером, мессенджером и т.п., откройте их сейчас: они войдут в резерв ОЗУ. "
+                    L"Потом нажмите «Я в игре: замерить».");
+            } else if (c->state == 2) {
+                MeasureClients(&c->m2, false, 0);
+                if (c->m2.n == 0) {
+                    ShowMsg(d, L"Не найдено окон игры (elementclient.exe). Дождитесь, пока окно откроется и загрузится, и нажмите снова.",
+                            MB_ICONWARNING);
+                    return TRUE;
+                }
+                unsigned total = 0, avail = 0;
+                MEMORYSTATUSEX ms;
+                ms.dwLength = sizeof(ms);
+                if (GlobalMemoryStatusEx(&ms)) { total = (unsigned)(ms.ullTotalPhys >> 20); avail = (unsigned)(ms.ullAvailPhys >> 20); }
+                c->out = c->m2;
+                c->out.demandPct = c->m1.demandPct;
+                c->out.wallMs = c->m1.wallMs;
+                c->out.n1 = c->m1.n;
+                c->out.reserveMb = total ? ReserveFromMeasure(total, avail, (unsigned)c->m2.resMb) : -1;
+                c->state = 3;
+                wchar_t t[700];
                 t[0] = 0;
-                Cat(t, 40, L"Принять: ");
-                AddNum(t, 40, (unsigned)SecFromMs((unsigned)c->el));
-                Cat(t, 40, L" с");
-                SetDlgItemTextW(d, IDOK, t);
+                Cat(t, 700, L"Готово.\nВремя загрузки: "); AddNum(t, 700, (unsigned)SecFromMs((unsigned)c->el));
+                Cat(t, 700, L" с.\nНагрузка окна при загрузке: ");
+                if (c->out.demandPct >= 0) { AddNum(t, 700, (unsigned)c->out.demandPct); Cat(t, 700, L"% одного ядра."); }
+                else Cat(t, 700, c->m1.n == 0 ? L"не замерена (при «Стоп» не нашлось окон игры)."
+                               : c->m1.n == 1 ? L"не замерена (окно игры уже было открыто до замера)."
+                                              : L"не замерена (было открыто несколько окон игры).");
+                Cat(t, 700, L"\nПамять окна: "); AddNum(t, 700, (unsigned)c->m2.clientMb); Cat(t, 700, L" МБ");
+                if (c->m2.n > 1) { Cat(t, 700, L" (среднее по окнам: "); AddNum(t, 700, (unsigned)c->m2.n); Cat(t, 700, L")"); }
+                Cat(t, 700, L".\nРезерв ОЗУ: ");
+                if (c->out.reserveMb >= 0) { AddNum(t, 700, (unsigned)c->out.reserveMb); Cat(t, 700, L" МБ (память Windows и ваших программ плюс запас)."); }
+                else Cat(t, 700, L"не замерен.");
+                Cat(t, 700, L"\nНажмите «Принять всё»: значения подставятся в поля. Замерено лишнего — просто поправьте поле вручную.");
+                SetDlgItemTextW(d, IDC_SW_HINT, t);
+                SetDlgItemTextW(d, IDOK, L"Принять всё");
                 SetDlgItemTextW(d, IDC_SW_GO, L"Готово");
                 EnableWindow(GetDlgItem(d, IDOK), TRUE);
                 EnableWindow(GetDlgItem(d, IDC_SW_GO), FALSE);
                 SendMessageW(d, DM_SETDEFID, IDOK, 0);
             }
-            InvalidateRect(GetDlgItem(d, IDC_SW_GO), NULL, TRUE);
-            InvalidateRect(GetDlgItem(d, IDOK), NULL, TRUE);
+            SwButtons(d);
             return TRUE;
         case IDOK:
-            if (c->state == 2) { c->result = SecFromMs((unsigned)c->el); EndDialog(d, 1); }
+            if (c->state == 3) { c->result = SecFromMs((unsigned)c->el); EndDialog(d, 1); }
             return TRUE;
         case IDCANCEL:
             EndDialog(d, 0);
@@ -2814,7 +3758,7 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
     return FALSE;
 }
 
-// Возвращает время загрузки в секундах или 0, если замер не принят
+// Возвращает время загрузки в секундах или 0, если замер не принят; остальное — в out (demandPct, clientMb, reserveMb: -1/0 — не замерено)
 static int RunStopwatch(HWND owner, int acc, Meas* out) {
     SwCtx c;
     c.d.dark = IsDarkNow();
@@ -2830,7 +3774,9 @@ static int RunStopwatch(HWND owner, int acc, Meas* out) {
     c.el = 0;
     c.acc = acc;
     c.result = 0;
-    c.meas.n = 0; c.meas.clientMb = 0; c.meas.demandPct = -1; c.meas.wallMs = 0;
+    MeasZero(&c.m1);
+    MeasZero(&c.m2);
+    MeasZero(&c.out);
     const bool dk = c.d.dark;
     const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (dk ? BS_OWNERDRAW : 0);
     alignas(4) WORD buf[460];
@@ -2838,173 +3784,17 @@ static int RunStopwatch(HWND owner, int acc, Meas* out) {
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, WS_EX_TOPMOST);
     PutW(p, 5);
-    PutW(p, 0); PutW(p, 0); PutW(p, 230); PutW(p, 100);
+    PutW(p, 0); PutW(p, 0); PutW(p, 230); PutW(p, 146);
     PutW(p, 0); PutW(p, 0);
-    PutS(p, L"Замер времени загрузки окна");
+    PutS(p, L"Замер параметров окна и ПК");
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 8, 214, 40, IDC_SW_HINT, 0x0082, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_CENTER, 8, 52, 214, 12, IDC_SW_TIME, 0x0082, L"0:00.0");
-    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 8, 74, 100, 15, IDC_SW_GO, 0x0080, L"Запустить и начать");
-    PutItem(p, buf, BTN | WS_DISABLED, 112, 74, 66, 15, IDOK, 0x0080, L"Принять");
-    PutItem(p, buf, BTN, 182, 74, 40, 15, IDCANCEL, 0x0080, L"Отмена");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 8, 214, 96, IDC_SW_HINT, 0x0082, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_CENTER, 8, 107, 214, 12, IDC_SW_TIME, 0x0082, L"0:00.0");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 8, 124, 100, 15, IDC_SW_GO, 0x0080, L"Запустить и начать");
+    PutItem(p, buf, BTN | WS_DISABLED, 112, 124, 66, 15, IDOK, 0x0080, L"Принять всё");
+    PutItem(p, buf, BTN, 182, 124, 40, 15, IDCANCEL, 0x0080, L"Отмена");
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, SwProc, reinterpret_cast<LPARAM>(&c));
-    *out = c.meas;
-    return c.result;
-}
-
-// ---------- замер памяти окна игры (окна можно запустить прямо отсюда) ----------
-struct MmCtx {
-    DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
-    int n;                     // сколько окон запускать для замера
-    int mb;                    // замеренная память окна, МБ (0 — ещё не замеряли)
-    int result;                // принятая память окна, МБ (0 — не принято)
-    int shownOpen, shownLeft;  // что показано в строке состояния (чтобы не перерисовывать зря)
-};
-
-static int ReadNum(HWND d, int id, int lo, int hi, int dflt);
-
-static void MmStatus(HWND d, MmCtx* c, bool force) {
-    int open = CountClients();
-    int left = g_lqOn ? g_lqN - g_lqPos : 0;
-    if (!force && open == c->shownOpen && left == c->shownLeft) return;
-    c->shownOpen = open;
-    c->shownLeft = left;
-    wchar_t t[160];
-    t[0] = 0;
-    Cat(t, 160, L"Окон игры открыто: ");
-    AddNum(t, 160, (unsigned)open);
-    if (left > 0) { Cat(t, 160, L". Ещё запускается: "); AddNum(t, 160, (unsigned)left); }
-    SetDlgItemTextW(d, IDC_MM_STAT, t);
-}
-
-static INT_PTR CALLBACK MmProc(HWND d, UINT m, WPARAM w, LPARAM l) {
-    MmCtx* c = reinterpret_cast<MmCtx*>(CtxOf(d));
-    INT_PTR res = 0;
-    if (m == WM_INITDIALOG) {
-        c = reinterpret_cast<MmCtx*>(l);
-        SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
-        if (c->d.dark) { DarkInit(d, &c->d); SendMessageW(d, DM_SETDEFID, IDC_MM_GO, 0); }
-        SetWindowPos(d, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        SetDlgItemInt(d, IDC_MM_N, (UINT)c->n, FALSE);
-        SendDlgItemMessageW(d, IDC_MM_N, EM_LIMITTEXT, 1, 0);
-        SetDlgItemTextW(d, IDC_MM_HINT,
-            L"Зачем: по памяти одного окна считается, сколько окон влезет в ОЗУ.\n"
-            L"Как замерить:\n"
-            L"1. Укажите число окон (хватит 3) и нажмите «Запустить окна»: откроются первые аккаунты списка с вашим "
-            L"интервалом. Если окна игры уже открыты, запускать не нужно.\n"
-            L"2. В каждом окне дойдите до игры (персонаж в мире) и подождите минуту: на экране входа памяти меньше.\n"
-            L"3. Нажмите «Замерить», затем «Принять».\n"
-            L"Другие программы закрывать не нужно: меряется только память самих окон.");
-        FitTextCtl(d, IDC_MM_HINT, 40);
-        MmStatus(d, c, true);
-        SetTimer(d, TIMER_MM, 1000, NULL);
-        return TRUE;
-    }
-    if (c && DarkColors(d, m, w, &res)) return res;
-    switch (m) {
-    case WM_DRAWITEM:
-        if (c && c->d.dark) { DrawDarkItem(reinterpret_cast<const DRAWITEMSTRUCT*>(l), &c->d); return TRUE; }
-        return FALSE;
-    case WM_TIMER:
-        if (w == TIMER_MM && c) MmStatus(d, c, false);
-        return TRUE;
-    case WM_DESTROY:
-        KillTimer(d, TIMER_MM);
-        if (c) DarkFree(&c->d);
-        return FALSE;
-    case WM_COMMAND:
-        if (!c) break;
-        switch (LOWORD(w)) {
-        case IDC_MM_RUN: {
-            if (g_accN <= 0) {
-                ShowMsg(d, L"Список пуст: сначала найдите батники в папке игры.", MB_ICONWARNING);
-                return TRUE;
-            }
-            c->n = ReadNum(d, IDC_MM_N, 1, 8, c->n);
-            if (CountClients() > 0 &&
-                !ShowMsgEx(d, L"Окна игры уже открыты. Запуск тех же аккаунтов может выбросить вас из уже открытых окон. Запустить ещё?",
-                           MB_ICONQUESTION, true))
-                return TRUE;
-            int idx[8], k = 0;
-            for (int i = 0; i < g_accN && k < c->n; ++i) idx[k++] = i;
-            LaunchStart(idx, k, false);
-            MmStatus(d, c, true);
-            return TRUE;
-        }
-        case IDC_MM_GO: {
-            Meas ms;
-            MeasureClients(&ms, false, 0);
-            if (ms.n == 0) {
-                ShowMsg(d, L"Не найдено окон игры (elementclient.exe). Нажмите «Запустить окна» (или откройте их сами), "
-                           L"дойдите до игры и повторите замер.", MB_ICONWARNING);
-                return TRUE;
-            }
-            c->mb = ms.clientMb;
-            wchar_t t[160];
-            t[0] = 0;
-            Cat(t, 160, L"Среднее по окнам (");
-            AddNum(t, 160, (unsigned)ms.n);
-            Cat(t, 160, L"): ");
-            AddNum(t, 160, (unsigned)ms.clientMb);
-            Cat(t, 160, ms.n < 2 ? L" МБ. Окно одно: надёжнее по 3." : L" МБ.");
-            SetDlgItemTextW(d, IDC_MM_RES, t);
-            t[0] = 0;
-            Cat(t, 160, L"Принять: ");
-            AddNum(t, 160, (unsigned)ms.clientMb);
-            Cat(t, 160, L" МБ");
-            SetDlgItemTextW(d, IDOK, t);
-            EnableWindow(GetDlgItem(d, IDOK), TRUE);
-            InvalidateRect(GetDlgItem(d, IDOK), NULL, TRUE);
-            return TRUE;
-        }
-        case IDOK:
-            if (c->mb > 0) { c->result = c->mb; EndDialog(d, 1); }
-            return TRUE;
-        case IDCANCEL:
-            EndDialog(d, 0);
-            return TRUE;
-        }
-        break;
-    }
-    return FALSE;
-}
-
-// Возвращает принятую память окна, МБ, или 0, если замер не принят
-static int RunMemMeasure(HWND owner) {
-    MmCtx c;
-    c.d.dark = IsDarkNow();
-    c.d.bg = NULL;
-    c.d.edit = NULL;
-    c.d.sel = 0;
-    c.d.pos = 0;
-    c.d.text = NULL;
-    c.d.icon = 0;
-    c.d.ask = 0;
-    c.n = 3;
-    c.mb = 0;
-    c.result = 0;
-    c.shownOpen = c.shownLeft = -1;
-    const bool dk = c.d.dark;
-    const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (dk ? BS_OWNERDRAW : 0);
-    alignas(4) WORD buf[480];
-    WORD* p = buf;
-    PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
-    PutD(p, WS_EX_TOPMOST);
-    PutW(p, 9);
-    PutW(p, 0); PutW(p, 0); PutW(p, 250); PutW(p, 140);
-    PutW(p, 0); PutW(p, 0);
-    PutS(p, L"Замер памяти окна игры");
-    PutW(p, 8); PutS(p, L"MS Shell Dlg");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 8, 234, 60, IDC_MM_HINT, 0x0082, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 74, 104, 10, 0xFFFF, 0x0082, L"Сколько окон запустить:");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 116, 72, 22, 13, IDC_MM_N, 0x0081, L"");
-    PutItem(p, buf, BTN, 144, 71, 98, 15, IDC_MM_RUN, 0x0080, L"Запустить окна");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 92, 234, 10, IDC_MM_STAT, 0x0082, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 104, 234, 10, IDC_MM_RES, 0x0082, L"");
-    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 8, 120, 70, 15, IDC_MM_GO, 0x0080, L"Замерить");
-    PutItem(p, buf, BTN | WS_DISABLED, 82, 120, 100, 15, IDOK, 0x0080, L"Принять");
-    PutItem(p, buf, BTN, 186, 120, 56, 15, IDCANCEL, 0x0080, L"Закрыть");
-    DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, MmProc, reinterpret_cast<LPARAM>(&c));
+    *out = c.out;
     return c.result;
 }
 
@@ -3022,14 +3812,14 @@ static void OfferLaunchScan(HWND owner, bool changed) {
     bool yes = ShowMsgEx(owner, t, MB_ICONQUESTION, true);
     g_asked = true;
     if (yes) {
-        LaunchStop(false);
+        SessCancel(true);
         MergeScan(changed);                                 // при смене папки старые записи без файла убираются
     }
     SaveLaunch();
 }
 
 // ---------- окно «Запуск аккаунтов» ----------
-// Четыре блока: «Аккаунты и пачки», «Темп запуска», «Ресурсы компьютера», «Автоматический расчёт». Серые подписи объясняют поля.
+// Блоки: «Аккаунты, пачки и интервал», «1. Замер параметров» (один мастер заполняет четыре поля), «2. Автоматический расчёт». Серые подписи объясняют поля.
 struct LaCtx {
     DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
     bool sync;                 // поле меняется программой: не реагировать на ввод
@@ -3045,8 +3835,8 @@ static void DrawSection(const DRAWITEMSTRUCT* di, bool dark) {
     HBRUSH b = CreateSolidBrush(dark ? CL_BG : GetSysColor(COLOR_BTNFACE));
     FillRect(dc, &rc, b);
     DeleteObject(b);
-    wchar_t t[48];
-    int n = GetWindowTextW(di->hwndItem, t, 48);
+    wchar_t t[96];                                          // заголовок до 95 символов (раньше 47: длинный обрезался)
+    int n = GetWindowTextW(di->hwndItem, t, 96);
     if (n < 0) n = 0;
     HFONT f = reinterpret_cast<HFONT>(SendMessageW(di->hwndItem, WM_GETFONT, 0, 0));
     HFONT bold = NULL;
@@ -3306,40 +4096,14 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
             }
             Meas ms;
             int sec = RunStopwatch(d, sel >= 0 ? sel : 0, &ms);
-            if (sec > 0) {
+            if (sec > 0) {                                  // принято: всё замеренное подставляется в поля
                 g_loadT = sec;
                 LaSetNum(d, c, IDC_LA_LOAD, sec);
-                wchar_t info[560];
-                info[0] = 0;
-                Cat(info, 560, L"Время загрузки: ");
-                AddNum(info, 560, (unsigned)sec);
-                Cat(info, 560, L" с (от запуска до «Стоп»).\n");
-                if (ms.demandPct >= 0) {
-                    g_demand = ms.demandPct;
-                    LaSetNum(d, c, IDC_LA_DEMAND, ms.demandPct);
-                    Cat(info, 560, L"Нагрузка окна при загрузке: ");
-                    AddNum(info, 560, (unsigned)ms.demandPct);
-                    Cat(info, 560, L"% одного ядра (процессорное время клиента за ");
-                    AddNum(info, 560, (unsigned)((ms.wallMs + 500) / 1000));
-                    Cat(info, 560, L" с загрузки). Подставлено в поле.");
-                } else if (ms.n == 1) {
-                    Cat(info, 560, L"Нагрузка не замерена: время жизни окна не совпало с секундомером (возможно, окно игры уже было открыто до замера). "
-                                   L"Закройте все окна игры и повторите.");
-                } else if (ms.n == 0) {
-                    Cat(info, 560, L"Нагрузка не замерена: при «Стоп» не найдено окон игры (elementclient.exe).");
-                } else {
-                    Cat(info, 560, L"Нагрузка не замерена: нужно ровно одно открытое окно игры, а их было несколько.");
-                }
-                Cat(info, 560, L"\nПамять окна замеряйте кнопкой «Замерить память окон...» (шаг 2).");
+                if (ms.demandPct >= 0) { g_demand = ms.demandPct; LaSetNum(d, c, IDC_LA_DEMAND, ms.demandPct); }
+                if (ms.clientMb > 0) { g_clientMb = ms.clientMb; LaSetNum(d, c, IDC_LA_MEMMB, ms.clientMb); }
+                if (ms.reserveMb >= 0) { g_reserveMb = ms.reserveMb; LaSetNum(d, c, IDC_LA_RESMB, ms.reserveMb); }
                 LaReadRes(d, c);
-                ShowMsg(d, info, MB_ICONINFORMATION);
             }
-            return TRUE;
-        }
-        case IDC_LA_MEASMEM: {
-            int mb = RunMemMeasure(d);
-            LaunchStop(false);                              // недозапущенные окна не продолжаем: список может измениться
-            if (mb > 0) { g_clientMb = mb; LaSetNum(d, c, IDC_LA_MEMMB, mb); LaInfo(d, c); }
             return TRUE;
         }
         case IDC_LA_CALC:
@@ -3385,7 +4149,7 @@ static INT_PTR CALLBACK LaProc(HWND d, UINT m, WPARAM w, LPARAM l) {
 }
 
 static void OpenLaunch(HWND owner) {
-    LaunchStop(false);                                      // список будет меняться: текущий запуск прерываем
+    SessCancel(true);                                       // список будет меняться: текущий запуск (и умный запуск) прерываем
     LaCtx c;
     c.d.dark = IsDarkNow();
     c.d.bg = NULL;
@@ -3408,7 +4172,7 @@ static void OpenLaunch(HWND owner) {
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
-    PutW(p, 38);
+    PutW(p, 34);
     PutW(p, 0); PutW(p, 0); PutW(p, 380); PutW(p, 332);
     PutW(p, 0); PutW(p, 0);
     PutS(p, L"Запуск аккаунтов");
@@ -3432,38 +4196,34 @@ static void OpenLaunch(HWND owner) {
     PutItem(p, buf, LBL, 8, 198, 178, 34, IDC_LA_H1, 0x0082,
             L"Пачка — окна, что запускаются одним пунктом меню. Интервал — пауза между стартами; расчёт ставит его: "
             L"время загрузки ÷ окон, грузящихся сразу.");
-    // ----- правая колонка: шаг 1 и шаг 2 -----
-    PutItem(p, buf, SEC, 196, 6, 176, 10, IDC_LA_SEC2, 0x0082, L"1. Время загрузки и нагрузка окна");
+    // ----- правая колонка: шаг 1 (один замер заполняет четыре поля) -----
+    PutItem(p, buf, SEC, 196, 6, 176, 10, IDC_LA_SEC2, 0x0082, L"1. Замер параметров окна и ПК");
     PutItem(p, buf, LBL, 196, 20, 126, 10, 0xFFFF, 0x0082, L"Время загрузки окна, с:");
     PutItem(p, buf, EDT | ES_NUMBER, 326, 18, 30, 13, IDC_LA_LOAD, 0x0081, L"");
-    PutItem(p, buf, LBL, 196, 35, 126, 10, 0xFFFF, 0x0082, L"Нагрузка окна при загрузке, %:");
-    PutItem(p, buf, EDT | ES_NUMBER, 326, 33, 30, 13, IDC_LA_DEMAND, 0x0081, L"");
-    PutItem(p, buf, BTN, 196, 49, 176, 14, IDC_LA_MEAS, 0x0080, L"Замерить секундомером...");
-    PutItem(p, buf, LBL, 196, 65, 176, 34, IDC_LA_H3, 0x0082,
-            L"Закройте окна игры и тяжёлые программы. Секундомер сам запустит аккаунт; «Стоп» — на выборе сервера. "
-            L"Заполнит оба поля.");
-    PutItem(p, buf, SEC, 196, 104, 176, 10, IDC_LA_SEC3, 0x0082, L"2. Память окна и резерв ОЗУ");
-    PutItem(p, buf, LBL, 196, 118, 126, 10, 0xFFFF, 0x0082, L"Память одного окна, МБ:");
-    PutItem(p, buf, EDT | ES_NUMBER, 326, 116, 34, 13, IDC_LA_MEMMB, 0x0081, L"");
-    PutItem(p, buf, LBL, 196, 134, 126, 10, 0xFFFF, 0x0082, L"Резерв ОЗУ под систему, МБ:");
-    PutItem(p, buf, EDT | ES_NUMBER, 326, 132, 34, 13, IDC_LA_RESMB, 0x0081, L"");
-    PutItem(p, buf, BTN, 196, 148, 176, 14, IDC_LA_MEASMEM, 0x0080, L"Замерить память окон...");
-    PutItem(p, buf, LBL, 196, 164, 176, 34, IDC_LA_H4, 0x0082,
-            L"Резерв — память Windows и программ. По умолчанию: Win 10 — 2,8 ГБ, Win 11 — 4,4 ГБ. "
-            L"Замер сам запустит окна.");
-    PutItem(p, buf, LBL, 196, 200, 176, 24, IDC_LA_INFO, 0x0082, L"");
-    // ----- внизу на всю ширину: шаг 3 -----
-    PutItem(p, buf, SEC, 8, 235, 364, 10, IDC_LA_SEC4, 0x0082, L"3. Автоматический расчёт: «Аккаунтов в пачке» и «Интервал»");
+    PutItem(p, buf, LBL, 196, 36, 126, 10, 0xFFFF, 0x0082, L"Нагрузка окна при загрузке, %:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 34, 30, 13, IDC_LA_DEMAND, 0x0081, L"");
+    PutItem(p, buf, LBL, 196, 52, 126, 10, 0xFFFF, 0x0082, L"Память одного окна, МБ:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 50, 34, 13, IDC_LA_MEMMB, 0x0081, L"");
+    PutItem(p, buf, LBL, 196, 68, 126, 10, 0xFFFF, 0x0082, L"Резерв ОЗУ под систему, МБ:");
+    PutItem(p, buf, EDT | ES_NUMBER, 326, 66, 34, 13, IDC_LA_RESMB, 0x0081, L"");
+    PutItem(p, buf, BTN, 196, 84, 176, 14, IDC_LA_MEAS, 0x0080, L"Замерить все параметры...");
+    PutItem(p, buf, LBL, 196, 101, 176, 84, IDC_LA_H3, 0x0082,
+            L"Один замер заполняет все четыре поля: программа сама запустит аккаунт, вы нажмёте «Стоп» на выборе сервера "
+            L"и дойдёте до игры. Окон открывать не нужно. Резерв по умолчанию: Win 10 — 2,8 ГБ, Win 11 — 4,4 ГБ; замер "
+            L"уточнит его под ваши программы. Числа можно вписать и вручную.");
+    PutItem(p, buf, LBL, 196, 189, 176, 28, IDC_LA_INFO, 0x0082, L"");
+    // ----- внизу на всю ширину: шаг 2 -----
+    PutItem(p, buf, SEC, 8, 235, 364, 10, IDC_LA_SEC4, 0x0082, L"2. Автоматический расчёт: «Аккаунтов в пачке» и «Интервал»");
     PutItem(p, buf, BTN, 8, 248, 84, 15, IDC_LA_CALC, 0x0080, L"По ПК");
     PutItem(p, buf, LBL, 98, 247, 274, 26, IDC_LA_H5, 0x0082,
             L"По железу: ядра, вся ОЗУ, диск. На одном ПК всегда одинаково и не зависит от запущенных программ. "
-            L"Использует поля справа (шаги 1–2) и резерв ОЗУ.");
+            L"Использует поля шага 1 (время, нагрузка, память окна, резерв ОЗУ).");
     PutItem(p, buf, BTN, 8, 276, 84, 15, IDC_LA_CALC2, 0x0080, L"По нагрузке");
     PutItem(p, buf, LBL, 98, 275, 274, 26, IDC_LA_H6, 0x0082,
             L"Берёт загрузку ЦП и свободную ОЗУ в момент нажатия и считает их постоянными на время игры. "
             L"Нажимайте, когда запущено всё, что будет работать. Резерв не нужен.");
     PutItem(p, buf, LBL, 8, 304, 236, 24, IDC_LA_ORDER, 0x0082,
-            L"Порядок: шаги 1 и 2 — один раз на спокойном ПК (или впишите числа сами), потом шаг 3. "
+            L"Порядок: шаг 1 — один раз (или впишите числа сами), потом шаг 2. "
             L"Без нагрузки обе кнопки дают близкие числа.");
     PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 252, 307, 58, 15, IDOK, 0x0080, L"Сохранить");
     PutItem(p, buf, BTN, 314, 307, 58, 15, IDCANCEL, 0x0080, L"Отмена");
@@ -3725,6 +4485,1229 @@ static bool PickFolder(HWND owner, const wchar_t* initial, wchar_t* out) {
                                    reinterpret_cast<LPARAM>(&c)) == 1;
 }
 
+// ---------- плашка окна ----------
+// Показывает данные активного окна игры: логин, ник, пароль, время запуска и работы, ОЗУ, ЦП (набор полей выбирается в
+// «Настройки → Плашка окна...»). По умолчанию ВЫКЛ. Пока выкл: нет окна, подписки на смену окна, таймера и класса окна.
+// Вкл: одна событийная подписка SetWinEventHook на смену активного окна (без опроса). Плашка создаётся, когда в фокусе окно
+// игры, и уничтожается при уходе из игры. Таймер раз в секунду есть, ТОЛЬКО если выбрано динамическое поле (время работы,
+// память, ЦП); только статические поля — таймера нет вообще. Логин/ник/пароль читаются один раз при смене окна из командной
+// строки процесса игры (ключи user:, role:, pwd: — те же, что в батнике); пароль читается только при включённой галочке,
+// держится в памяти, пока плашка на экране, затем стирается и никогда не пишется в журнал. Плашка не берёт фокус и не
+// перехватывает мышь. Расход на обновление замеряется (кольцо из последних 60 замеров, только в памяти) и выводится в настройках.
+#define TIMER_INFO    6
+#define INFO_MARGIN   12
+#define IDC_IN_ON     600     // окно «Плашка окна»: галочки (600..602), поля (610..617), схема, итог
+#define IDC_IN_TOP    601
+#define IDC_IN_LINK   602
+#define IDC_IN_F0     610
+#define IDC_IN_POS    620
+#define IDC_IN_COST   621
+#define IDC_IN_H1     622
+static const wchar_t INFO_CLASS[] = L"pw_tool_info";
+static bool      g_infoOn;                  // функция включена
+static bool      g_infoTop = true;          // поверх всех окон
+static bool      g_infoLink;                // положение = положение уведомлений
+static int       g_infoPos = 1;             // 0..8, по умолчанию сверху по центру
+static unsigned  g_infoFields = INFO_DEF;
+static HWINEVENTHOOK g_infoHook;
+static HWND      g_info;
+static HFONT     g_infoFont;
+static bool      g_infoDark, g_infoReg;
+static WNDCLASSW g_iwc;
+static HANDLE    g_ih;                      // процесс показываемого окна (пока плашка на экране)
+static DWORD     g_infoPid;
+static ULONGLONG g_infoBorn, g_infoPrevCpu, g_infoPrevWall;
+static HWND      g_infoFg;
+static wchar_t   g_iLogin[LA_LOGIN_LEN], g_iRole[40], g_iPwd[40];
+struct InfoLine { wchar_t lab[16]; wchar_t val[40]; };
+static InfoLine  g_il[12];
+static int       g_ilN, g_infoW, g_infoH, g_infoLW, g_infoLH;
+static CostRing  g_cost;                    // замеры расхода за последнюю минуту
+static unsigned  g_costKb;                  // прирост рабочего набора программы при показе, КБ
+static bool      g_costKbOk;
+static GetPmiFn  g_infoPmi;
+
+typedef LONG (WINAPI *NtQipFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+struct PwUStr { USHORT len, max; PWSTR buf; };               // UNICODE_STRING
+alignas(8) static BYTE g_ibuf[2304];                          // ответ ProcessCommandLineInformation (в нём пароль: стирается сразу)
+
+static void InfoWipeSecrets() {
+    for (int i = 0; i < (int)sizeof(g_ibuf); ++i) g_ibuf[i] = 0;
+    for (int i = 0; i < 40; ++i) g_iPwd[i] = 0;
+}
+
+// Читает логин/ник/пароль (только выбранные поля) из командной строки процесса; нет данных — поля пустые
+static void InfoReadCmd(HANDLE h, unsigned mask) {
+    g_iLogin[0] = 0; g_iRole[0] = 0; g_iPwd[0] = 0;
+    if (!InfoCmd(mask)) return;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    NtQipFn q = nt ? reinterpret_cast<NtQipFn>(Proc(nt, "NtQueryInformationProcess")) : NULL;
+    if (!q) return;
+    ULONG got = 0;
+    LONG st = q(h, 60 /* ProcessCommandLineInformation */, g_ibuf, sizeof(g_ibuf), &got);
+    bool found = false;
+    if (st >= 0) {
+        PwUStr* u = reinterpret_cast<PwUStr*>(g_ibuf);
+        BYTE* b = reinterpret_cast<BYTE*>(u->buf);
+        if (b && b >= g_ibuf + sizeof(PwUStr) && b + u->len + sizeof(wchar_t) <= g_ibuf + sizeof(g_ibuf)) {
+            u->buf[u->len / sizeof(wchar_t)] = 0;
+            if (mask & INFO_LOGIN) found = CmdArg(u->buf, L"user:", g_iLogin, LA_LOGIN_LEN);
+            if (mask & INFO_ROLE) CmdArg(u->buf, L"role:", g_iRole, 40);
+            if (mask & INFO_PWD) CmdArg(u->buf, L"pwd:", g_iPwd, 40);
+        }
+    }
+    for (int i = 0; i < (int)sizeof(g_ibuf); ++i) g_ibuf[i] = 0;
+    if ((mask & INFO_LOGIN) && !found) LogMsg("info: no user: in process command line");
+}
+
+// Открывает процесс, если это клиент игры; иначе NULL
+static HANDLE InfoOpenGame(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return NULL;
+    wchar_t name[MAX_PATH];
+    if (!ExeName(h, name) || !EqNoCase(name, TARGET_EXE)) { CloseHandle(h); return NULL; }
+    return h;
+}
+
+static void InfoLineAdd(const wchar_t* lab, const wchar_t* val) {
+    if (g_ilN >= 12) return;
+    CopyStr(g_il[g_ilN].lab, lab, 16);
+    CopyStr(g_il[g_ilN].val, val, 40);
+    ++g_ilN;
+}
+
+static bool SessForecast(Fc* f);                            // прогноз умного запуска (ниже)
+static void FcText(wchar_t* out, int cap, unsigned sec) {
+    wchar_t t[24];
+    FmtDur(t, 24, sec);
+    out[0] = 0;
+    Cat(out, cap, L"≈ ");
+    Cat(out, cap, t);
+}
+
+// Строки плашки по выбранным полям; обращается к системе только за выбранным
+static void InfoBuild() {
+    g_ilN = 0;
+    wchar_t v[40];
+    const unsigned f = g_infoFields;
+    FILETIME cr, ex, kr, us, nowFt;
+    bool haveT = false;
+    if (g_ih && (f & (INFO_START | INFO_UPTIME | INFO_CPU))) haveT = GetProcessTimes(g_ih, &cr, &ex, &kr, &us) != 0;
+    GetSystemTimeAsFileTime(&nowFt);
+    const ULONGLONG now = FtU(nowFt);
+    if (f & INFO_LOGIN) InfoLineAdd(L"Логин", g_iLogin[0] ? g_iLogin : L"не определён");
+    if ((f & INFO_ROLE) && g_iRole[0]) InfoLineAdd(L"Ник", g_iRole);
+    if (f & INFO_PWD) InfoLineAdd(L"Пароль", g_iPwd[0] ? g_iPwd : L"—");
+    if (f & INFO_START) {
+        FILETIME lf;
+        SYSTEMTIME st;
+        if (haveT && FileTimeToLocalFileTime(&cr, &lf) && FileTimeToSystemTime(&lf, &st)) FmtClock(v, 40, st.wHour, st.wMinute, st.wSecond);
+        else CopyStr(v, L"—", 40);
+        InfoLineAdd(L"Запущено", v);
+    }
+    if (f & INFO_UPTIME) {
+        if (haveT && now > FtU(cr)) FmtDur(v, 40, (now - FtU(cr)) / 10000000ULL);
+        else CopyStr(v, L"—", 40);
+        InfoLineAdd(L"Работает", v);
+    }
+    if (f & (INFO_MEMP | INFO_MEMW)) {
+        PwPmc pc;
+        pc.cb = sizeof(pc);
+        pc.priv = 0;
+        pc.ws = 0;
+        bool ok = g_infoPmi && g_ih && g_infoPmi(g_ih, &pc, sizeof(pc));
+        for (int k = 0; k < 2; ++k) {
+            unsigned bit = k ? INFO_MEMW : INFO_MEMP;
+            if (!(f & bit)) continue;
+            if (ok) { UtoW(v, (unsigned)((k ? pc.ws : pc.priv) >> 20)); Cat(v, 40, L" МБ"); }
+            else CopyStr(v, L"—", 40);
+            InfoLineAdd(k ? L"ОЗУ физически" : L"ОЗУ выделено", v);
+        }
+    }
+    if (f & INFO_CPU) {
+        CopyStr(v, L"—", 40);
+        if (haveT) {
+            ULONGLONG cpu = FtU(kr) + FtU(us);
+            int p = CpuPctOf(cpu - g_infoPrevCpu, now - g_infoPrevWall);
+            if (p >= 0) {
+                UtoW(v, (unsigned)p); Cat(v, 40, L"%");
+                g_infoPrevCpu = cpu;
+                g_infoPrevWall = now;
+            }
+        }
+        InfoLineAdd(L"ЦП (% ядра)", v);
+    }
+    Fc fc;
+    if (SessForecast(&fc)) {                                // во время умного запуска: сколько осталось по прошлой работе
+        FcText(v, 40, fc.win);   InfoLineAdd(L"До конца окна", v);
+        FcText(v, 40, fc.batch); InfoLineAdd(L"До конца пачки", v);
+        FcText(v, 40, fc.sess);  InfoLineAdd(L"До конца сессии", v);
+        if (fc.few) InfoLineAdd(L"Прогноз", L"мало данных");
+    }
+}
+
+// Уведомления должны быть выше плашки: после любого изменения порядка окон поднимаем уведомление
+static void InfoKeepToastAbove() {
+    if (g_toast) SetWindowPos(g_toast, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// Размер и положение по строкам; first — первый показ или смена окна (размер пересчитывается заново, иначе только растёт)
+static void InfoLayout(bool first) {
+    if (!g_info || g_ilN <= 0) return;
+    HDC dc = GetDC(g_info);
+    HGDIOBJ of = SelectObject(dc, g_infoFont);
+    int lw = 0, vw = 0, lh = 14;
+    for (int i = 0; i < g_ilN; ++i) {
+        SIZE a, b;
+        a.cx = a.cy = b.cx = b.cy = 0;
+        GetTextExtentPoint32W(dc, g_il[i].lab, lstrlenW(g_il[i].lab), &a);
+        GetTextExtentPoint32W(dc, g_il[i].val, lstrlenW(g_il[i].val), &b);
+        if (a.cx > lw) lw = a.cx;
+        if (b.cx > vw) vw = b.cx;
+        if (a.cy > lh) lh = a.cy;
+    }
+    SelectObject(dc, of);
+    ReleaseDC(g_info, dc);
+    int lineH = lh + 3;
+    int w = 12 + lw + 10 + vw + 12, h = 16 + g_ilN * lineH - 3;
+    if (!first && w <= g_infoW && h == g_infoH) return;     // на тиках окно только растёт: без дрожания ширины
+    if (!first && w < g_infoW) w = g_infoW;
+    g_infoW = w; g_infoH = h; g_infoLW = lw; g_infoLH = lineH;
+    RECT wa;
+    wa.left = 0; wa.top = 0; wa.right = GetSystemMetrics(SM_CXSCREEN); wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    HMONITOR hm = MonitorFromWindow(g_infoFg, MONITOR_DEFAULTTOPRIMARY);
+    if (hm && GetMonitorInfoW(hm, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x, y;
+    ToastPos(g_infoLink ? g_toastPos : g_infoPos, w, h, &wa, INFO_MARGIN, &x, &y);
+    if (first) {
+        SetWindowPos(g_info, g_infoTop ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InfoKeepToastAbove();
+    } else {
+        SetWindowPos(g_info, NULL, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    SetWindowRgn(g_info, CreateRoundRectRgn(0, 0, w + 1, h + 1, 12, 12), TRUE);
+    InvalidateRect(g_info, NULL, TRUE);
+}
+
+// Обновление по таймеру: пересборка строк и перерисовка; время работы замеряется для окна настроек
+static void InfoTick() {
+    if (!g_info) return;
+    LARGE_INTEGER t0, t1, fr;
+    QueryPerformanceCounter(&t0);
+    InfoBuild();
+    InfoLayout(false);
+    InvalidateRect(g_info, NULL, FALSE);
+    UpdateWindow(g_info);                                   // перерисовка внутри замера
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fr);
+    if (fr.QuadPart > 0 && t1.QuadPart >= t0.QuadPart) {
+        if (g_cost.mask != g_infoFields) CostReset(&g_cost, g_infoFields);
+        CostAdd(&g_cost, (unsigned)((t1.QuadPart - t0.QuadPart) * 1000000LL / fr.QuadPart));
+    }
+}
+
+static LRESULT CALLBACK InfoProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        COLORREF bg = g_infoDark ? RGB(43, 43, 43)    : RGB(249, 249, 249);
+        COLORREF fg = g_infoDark ? RGB(255, 255, 255) : RGB(32, 32, 32);
+        COLORREF lb = g_infoDark ? RGB(150, 150, 150) : RGB(100, 100, 100);
+        COLORREF bd = g_infoDark ? RGB(84, 84, 84)    : RGB(205, 205, 205);
+        HBRUSH bb = CreateSolidBrush(bg);
+        HPEN bp = CreatePen(PS_SOLID, 1, bd);
+        HGDIOBJ ob = SelectObject(dc, bb);
+        HGDIOBJ op = SelectObject(dc, bp);
+        RoundRect(dc, 0, 0, rc.right, rc.bottom, 12, 12);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(bp);
+        DeleteObject(bb);
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ of = SelectObject(dc, g_infoFont);
+        for (int i = 0; i < g_ilN; ++i) {
+            RECT r = rc;
+            r.top = 8 + i * g_infoLH;
+            r.bottom = r.top + g_infoLH;
+            r.left = 12;
+            r.right = 12 + g_infoLW;
+            SetTextColor(dc, lb);
+            DrawTextW(dc, g_il[i].lab, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            r.left = 12 + g_infoLW + 10;
+            r.right = rc.right - 8;
+            SetTextColor(dc, fg);
+            DrawTextW(dc, g_il[i].val, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, of);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_TIMER:
+        if (w == TIMER_INFO) InfoTick();
+        return 0;
+    case WM_DESTROY:
+        KillTimer(h, TIMER_INFO);
+        if (g_infoFont) { DeleteObject(g_infoFont); g_infoFont = NULL; }
+        g_info = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static bool InfoCreate() {
+    if (!g_infoReg) {
+        g_iwc.lpfnWndProc   = InfoProc;
+        g_iwc.hInstance     = g_hInst;
+        g_iwc.lpszClassName = INFO_CLASS;
+        if (!RegisterClassW(&g_iwc)) return false;
+        g_infoReg = true;
+    }
+    g_infoDark = IsDarkNow();
+    g_info = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | (g_infoTop ? WS_EX_TOPMOST : 0),
+                             INFO_CLASS, L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_hInst, NULL);
+    if (!g_info) return false;
+    SetLayeredWindowAttributes(g_info, 0, 232, LWA_ALPHA);   // чуть прозрачная; с WS_EX_TRANSPARENT мышь проходит сквозь плашку
+    g_infoFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    return true;
+}
+
+// Убирает плашку и всё, что к ней относится: окно, таймер, шрифт, дескриптор процесса, пароль в памяти
+static void InfoHide() {
+    bool was = g_info || g_ih;
+    if (g_info) DestroyWindow(g_info);                      // WM_DESTROY: таймер, шрифт
+    if (g_ih) { CloseHandle(g_ih); g_ih = NULL; }
+    g_infoPid = 0;
+    g_iLogin[0] = 0; g_iRole[0] = 0;
+    InfoWipeSecrets();
+    if (!g_infoOn && g_infoReg && UnregisterClassW(INFO_CLASS, g_hInst)) g_infoReg = false;
+    if (was) Trim();
+}
+
+// Окно в фокусе сменилось: показать/обновить плашку для окна игры или убрать её
+static void InfoRefresh(HWND fg, bool force) {
+    if (!g_infoOn) { InfoHide(); return; }
+    DWORD pid = fg ? TargetPid(fg) : 0;
+    if (!pid || pid == GetCurrentProcessId()) { InfoHide(); return; }
+    if (!force && g_info && pid == g_infoPid) { g_infoFg = fg; return; }   // то же окно игры (её второе окно, диалог)
+    HANDLE h = InfoOpenGame(pid);
+    if (!h) { InfoHide(); return; }
+    if (g_ih) CloseHandle(g_ih);
+    g_ih = h;
+    g_infoPid = pid;
+    g_infoFg = fg;
+    FILETIME cr, ex, kr, us, nowFt;
+    g_infoBorn = 0;
+    g_infoPrevCpu = 0;
+    GetSystemTimeAsFileTime(&nowFt);
+    if (GetProcessTimes(h, &cr, &ex, &kr, &us)) { g_infoBorn = FtU(cr); g_infoPrevCpu = FtU(kr) + FtU(us); }
+    g_infoPrevWall = FtU(nowFt);
+    InfoReadCmd(h, g_infoFields);
+    const bool fresh = (g_info == NULL);
+    PwPmc pc;
+    pc.cb = sizeof(pc);
+    pc.ws = 0;
+    bool haveMem = fresh && g_infoPmi && g_infoPmi(GetCurrentProcess(), &pc, sizeof(pc));
+    SIZE_T before = pc.ws;
+    if (fresh && !InfoCreate()) { InfoHide(); return; }
+    InfoBuild();
+    if (g_ilN == 0) { InfoHide(); return; }                 // ни одного поля не выбрано: показывать нечего
+    InfoLayout(true);
+    if (InfoDyn(g_infoFields) || g_sess == 1) SetTimer(g_info, TIMER_INFO, 1000, NULL);   // таймер и в умном запуске: прогноз идёт
+    else KillTimer(g_info, TIMER_INFO);
+    if (haveMem) {                                          // сколько рабочего набора добавило появление плашки (пик, потом обрезается)
+        UpdateWindow(g_info);
+        PwPmc p2;
+        p2.cb = sizeof(p2);
+        p2.ws = 0;
+        if (g_infoPmi(GetCurrentProcess(), &p2, sizeof(p2))) {
+            g_costKb = p2.ws > before ? (unsigned)((p2.ws - before) >> 10) : 0;
+            g_costKbOk = true;
+        }
+    }
+    Trim();
+}
+
+static void CALLBACK InfoWinEvent(HWINEVENTHOOK, DWORD ev, HWND hwnd, LONG, LONG, DWORD, DWORD) {
+    if (ev == EVENT_SYSTEM_FOREGROUND && g_infoOn) InfoRefresh(hwnd, false);
+}
+
+// Применяет текущие настройки: включает/выключает подписку и плашку (при выключении всё освобождается)
+static void InfoApply() {
+    if (g_infoOn) {
+        if (!g_infoHook) {
+            HMODULE k = GetModuleHandleW(L"kernel32.dll");
+            g_infoPmi = k ? reinterpret_cast<GetPmiFn>(Proc(k, "K32GetProcessMemoryInfo")) : NULL;
+            g_infoHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, InfoWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+            if (!g_infoHook) {
+                LogMsg("info: SetWinEventHook failed");
+                ShowToast(L"Плашка окна: не удалось подписаться на смену окна");
+                g_infoOn = false;
+            }
+        }
+        if (g_infoOn) InfoRefresh(GetForegroundWindow(), true);
+    }
+    if (!g_infoOn) {
+        if (g_infoHook) { UnhookWinEvent(g_infoHook); g_infoHook = NULL; }
+        InfoHide();
+    }
+    Trim();
+}
+
+static void LoadInfoIni() {
+    g_infoOn = false; g_infoTop = true; g_infoLink = false; g_infoPos = 1; g_infoFields = INFO_DEF;
+    if (!g_ini[0]) return;
+    g_infoOn = GetPrivateProfileIntW(L"info", L"on", 0, g_ini) != 0;
+    g_infoTop = GetPrivateProfileIntW(L"info", L"top", 1, g_ini) != 0;
+    g_infoLink = GetPrivateProfileIntW(L"info", L"link", 0, g_ini) != 0;
+    int p = (int)GetPrivateProfileIntW(L"info", L"pos", 1, g_ini);
+    g_infoPos = (p >= 0 && p <= 8) ? p : 1;
+    g_infoFields = InfoMask((int)GetPrivateProfileIntW(L"info", L"fields", INFO_DEF, g_ini));
+}
+
+static void SaveInfoIni() {
+    if (!g_ini[0]) return;
+    wchar_t n[12];
+    WritePrivateProfileStringW(L"info", L"on",   g_infoOn   ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"info", L"top",  g_infoTop  ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"info", L"link", g_infoLink ? L"1" : L"0", g_ini);
+    UtoW(n, (unsigned)g_infoPos);
+    WritePrivateProfileStringW(L"info", L"pos", n, g_ini);
+    UtoW(n, g_infoFields);
+    WritePrivateProfileStringW(L"info", L"fields", n, g_ini);
+}
+
+static void InfoShutdown() {                                // выход из программы
+    g_infoOn = false;
+    InfoApply();
+}
+
+// ---------- умный запуск, отметки закрытых окон ----------
+// Слежение за окнами, запущенными из трея: раз в 2 с (ТОЛЬКО пока есть такие окна или идёт умный запуск) сверяются логины
+// запущенных клиентов (из их командной строки, ключ user:) с логинами аккаунтов. Окно закрылось — аккаунт отмечен; когда
+// закрыты окна всех аккаунтов пачки, пачка отмечена в меню. Время между закрытиями окон копится в статистике и даёт прогноз.
+struct Trk { wchar_t file[LA_FILE_LEN]; wchar_t login[LA_LOGIN_LEN]; DWORD t; unsigned char st; };   // st: 1 запущено, ещё не видно; 2 видно
+static Trk  g_trk[MAX_ACC];
+static int  g_trkN;
+struct RunC { DWORD pid; wchar_t login[LA_LOGIN_LEN]; };
+static RunC g_rc[MAX_CLIENTS];
+static int  g_rcN;
+static DWORD g_refT;                         // от какого момента считается время на текущее окно
+static bool g_refOk, g_refFresh;             // отсчёт идёт; первый интервал после запуска (включает загрузку) в статистику не берётся
+static bool g_sessAdopt;                     // после перезапуска программы: подхватить уже открытые окна при продолжении
+
+static void TrkLogin(DWORD pid, wchar_t* out) {
+    out[0] = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    NtQipFn q = nt ? reinterpret_cast<NtQipFn>(Proc(nt, "NtQueryInformationProcess")) : NULL;
+    if (q) {
+        ULONG got = 0;
+        if (q(h, 60 /* ProcessCommandLineInformation */, g_ibuf, sizeof(g_ibuf), &got) >= 0) {
+            PwUStr* u = reinterpret_cast<PwUStr*>(g_ibuf);
+            BYTE* b = reinterpret_cast<BYTE*>(u->buf);
+            if (b && b >= g_ibuf + sizeof(PwUStr) && b + u->len + sizeof(wchar_t) <= g_ibuf + sizeof(g_ibuf)) {
+                u->buf[u->len / sizeof(wchar_t)] = 0;
+                CmdArg(u->buf, L"user:", out, LA_LOGIN_LEN);
+            }
+        }
+        for (int i = 0; i < (int)sizeof(g_ibuf); ++i) g_ibuf[i] = 0;     // в строке есть пароль: стираем сразу
+    }
+    CloseHandle(h);
+}
+
+// Список запущенных клиентов с логинами (логин процесса читается один раз, дальше из кэша по PID)
+static bool TrkRefreshRunning() {
+    DWORD pids[MAX_CLIENTS];
+    int m = FindTargets(pids);
+    if (m < 0) return false;
+    RunC nc[MAX_CLIENTS];
+    for (int i = 0; i < m; ++i) {
+        nc[i].pid = pids[i];
+        int f = -1;
+        for (int j = 0; j < g_rcN; ++j) if (g_rc[j].pid == pids[i]) { f = j; break; }
+        if (f >= 0) CopyStr(nc[i].login, g_rc[f].login, LA_LOGIN_LEN);
+        else TrkLogin(pids[i], nc[i].login);
+    }
+    for (int i = 0; i < m; ++i) { g_rc[i].pid = nc[i].pid; CopyStr(g_rc[i].login, nc[i].login, LA_LOGIN_LEN); }
+    g_rcN = m;
+    return true;
+}
+
+static bool TrkRunning(const wchar_t* login) {
+    if (!login[0]) return false;
+    for (int i = 0; i < g_rcN; ++i) if (g_rc[i].login[0] && EqNoCase(g_rc[i].login, login)) return true;
+    return false;
+}
+
+static void TrkRemove(int t) {
+    for (int j = t; j < g_trkN - 1; ++j) {
+        CopyStr(g_trk[j].file, g_trk[j + 1].file, LA_FILE_LEN);
+        CopyStr(g_trk[j].login, g_trk[j + 1].login, LA_LOGIN_LEN);
+        g_trk[j].t = g_trk[j + 1].t;
+        g_trk[j].st = g_trk[j + 1].st;
+    }
+    --g_trkN;
+}
+
+static int TrkFind(const wchar_t* file) {
+    for (int t = 0; t < g_trkN; ++t) if (CmpNoCase(g_trk[t].file, file) == 0) return t;
+    return -1;
+}
+
+static void TrkLaunched(int i) {
+    if (i < 0 || i >= g_accN) return;
+    DWORD now = GetTickCount();
+    int f = TrkFind(g_acc[i].file);
+    if (f < 0) {
+        if (g_trkN >= MAX_ACC) return;
+        f = g_trkN++;
+        CopyStr(g_trk[f].file, g_acc[i].file, LA_FILE_LEN);
+    }
+    CopyStr(g_trk[f].login, g_acc[i].login, LA_LOGIN_LEN);
+    g_trk[f].t = now;
+    g_trk[f].st = 1;
+    if (g_trkN == 1) { g_refT = now; g_refOk = true; g_refFresh = true; }
+    SetTimer(g_hwnd, TIMER_TRK, 2000, NULL);
+}
+
+// Окна, уже открытые к моменту продолжения паузы после перезапуска программы: подхватываем по логину
+static void TrkAdopt() {
+    if (!TrkRefreshRunning()) return;
+    for (int c = 0; c < g_rcN; ++c) {
+        if (!g_rc[c].login[0]) continue;
+        for (int i = 0; i < g_accN; ++i) {
+            if (!EqNoCase(g_acc[i].login, g_rc[c].login) || AccDone(i) || TrkFind(g_acc[i].file) >= 0 || g_trkN >= MAX_ACC) continue;
+            int f = g_trkN++;
+            CopyStr(g_trk[f].file, g_acc[i].file, LA_FILE_LEN);
+            CopyStr(g_trk[f].login, g_acc[i].login, LA_LOGIN_LEN);
+            g_trk[f].t = GetTickCount();
+            g_trk[f].st = 2;
+            break;
+        }
+    }
+}
+
+// Сколько окон осталось в текущей пачке и во всей сессии (включая то, что открыто и ждёт работы)
+static void SessRemain(int* rb, int* rs) {
+    int cand[MAX_ACC * 2], n = 0;
+    for (int t = 0; t < g_trkN && n < MAX_ACC * 2; ++t) {
+        int idx = AccByFile(g_trk[t].file);
+        if (idx >= 0) cand[n++] = idx;
+    }
+    if (g_lqOn) { for (int k = g_lqPos; k < g_lqN && n < MAX_ACC * 2; ++k) cand[n++] = g_lq[k]; }
+    else        { for (int k = 0; k < g_rsN && n < MAX_ACC * 2; ++k) cand[n++] = g_rs[k]; }
+    *rs = n;
+    *rb = 0;
+    if (n == 0) return;
+    int mn = cand[0];
+    for (int i = 1; i < n; ++i) if (cand[i] < mn) mn = cand[i];
+    int b = BatchOfIdx(mn);
+    if (b < 0) { *rb = 1; return; }
+    for (int i = 0; i < n; ++i) if (BatchOfIdx(cand[i]) == b) ++*rb;
+}
+
+static bool SessForecast(Fc* f) {
+    if (g_sess != 1) return false;
+    int rb = 0, rs = 0;
+    SessRemain(&rb, &rs);
+    if (rs <= 0) return false;
+    unsigned el = g_refOk ? (unsigned)((GetTickCount() - g_refT) / 1000u) : 0;
+    FcCalc(HistAvg(&g_hist), g_hist.n, el, rb, rs, f);
+    return true;
+}
+
+static void SessPlateRefresh() {
+    if (g_infoOn) InfoRefresh(GetForegroundWindow(), true);
+}
+
+static void SessSave() {                                   // пауза переживает перезапуск программы: остаток очереди в ini
+    if (!g_ini[0]) return;
+    WritePrivateProfileStringW(L"session", NULL, NULL, g_ini);
+    if (g_sess != 2 || g_rsN <= 0) return;
+    wchar_t key[12], num[12];
+    UtoW(num, (unsigned)g_rsN);
+    WritePrivateProfileStringW(L"session", L"count", num, g_ini);
+    for (int i = 0; i < g_rsN; ++i) {
+        KeyNum(key, L'q', i + 1);
+        if (g_rs[i] >= 0 && g_rs[i] < g_accN) WritePrivateProfileStringW(L"session", key, g_acc[g_rs[i]].file, g_ini);
+    }
+}
+
+static void SessLoad() {
+    g_sess = 0;
+    if (!g_ini[0]) return;
+    int cnt = (int)GetPrivateProfileIntW(L"session", L"count", 0, g_ini);
+    if (cnt <= 0 || cnt > MAX_ACC) return;
+    wchar_t key[12], val[LA_FILE_LEN];
+    int n = 0;
+    for (int i = 1; i <= cnt; ++i) {
+        KeyNum(key, L'q', i);
+        GetPrivateProfileStringW(L"session", key, L"", val, LA_FILE_LEN, g_ini);
+        int a = IsBatName(val) ? AccByFile(val) : -1;
+        if (a >= 0 && n < MAX_ACC) g_rs[n++] = a;
+    }
+    if (n <= 0) { SessSave(); return; }
+    g_rsN = n;
+    g_rsLimit = true;
+    g_sess = 2;
+    g_sessAdopt = true;
+    SetTimer(g_hwnd, TIMER_TRK, 2000, NULL);
+}
+
+static void SessCancel(bool say) {
+    bool was = g_sess != 0;
+    const bool q = g_lqOn;
+    const int rem = q ? g_lqN - g_lqPos : g_rsN;
+    if (was) g_hcSub = 3;                                    // для истории: отмена умного запуска, а не обычное прерывание
+    LaunchStop(false);
+    if (was && !(q && rem > 0)) HistLog(HE_CANCEL, 3, 0, rem, NULL, NULL);   // на паузе очереди нет: событие пишем здесь
+    g_sess = 0;
+    g_sessAdopt = false;
+    if (was) { SessSave(); if (say) ShowToast(L"Умный запуск отменён"); SessPlateRefresh(); }
+}
+
+static void SessStart() {
+    if (g_sess || g_lqOn) { ShowToast(L"Умный запуск уже идёт: пауза и отмена — в меню трея"); return; }
+    int all[MAX_ACC], idx[MAX_ACC];
+    int n = AllBatchIdx(all), m = 0;
+    for (int k = 0; k < n; ++k) if (!(g_marksOn && AccDone(all[k]))) idx[m++] = all[k];    // уже проработанные пропускаем
+    if (m == 0) { ShowToast(n ? L"Все аккаунты уже отмечены (проработаны). Отметки сбросятся в назначенное время" : L"В пачках нет аккаунтов"); return; }
+    if (m == n) LaunchAll(); else LaunchStart(idx, m, true, 2);
+    if (!g_lqOn) return;
+    g_sess = 1;
+    g_sessAdopt = false;
+    g_refT = GetTickCount(); g_refOk = true; g_refFresh = true;
+    SetTimer(g_hwnd, TIMER_TRK, 2000, NULL);
+    SessPlateRefresh();
+}
+
+static void SessPause() {
+    if (g_sess != 1 || !g_lqOn) return;
+    g_hcSub = 2;                                             // для истории: пауза
+    LaunchStop(true);                                        // остаток очереди запоминается
+    if (g_rsN <= 0) return;
+    g_sess = 2;
+    g_refOk = false;
+    SessSave();
+    wchar_t t[96], num[12];
+    t[0] = 0;
+    Cat(t, 96, L"Умный запуск на паузе (осталось ");
+    UtoW(num, (unsigned)g_rsN); Cat(t, 96, num);
+    Cat(t, 96, L"). Продолжить — в меню трея");
+    ShowToast(t);
+    SessPlateRefresh();
+}
+
+static void SessResume() {
+    if (g_sess != 2 || g_rsN <= 0 || g_lqOn) return;
+    if (g_sessAdopt) { TrkAdopt(); g_sessAdopt = false; }
+    g_sess = 1;
+    g_refT = GetTickCount(); g_refOk = true; g_refFresh = true;
+    LaunchResume();
+    if (!g_lqOn) { g_sess = 2; return; }
+    SessSave();
+    SetTimer(g_hwnd, TIMER_TRK, 2000, NULL);
+    SessPlateRefresh();
+}
+
+// Окно закрыто: аккаунт отмечается; интервал с прошлого закрытия — в статистику (кроме первого после запуска/продолжения)
+static void TrkClosed(const wchar_t* file, DWORD now) {
+    if (g_marksOn && DoneAdd(file)) SaveDoneIni();
+    if (g_sess == 2) { g_refOk = false; return; }
+    if (g_refOk && !g_refFresh) {
+        unsigned sec = (now - g_refT) / 1000u;
+        int slot = g_hist.pos;
+        if (HistAdd(&g_hist, sec)) SaveHistSlot(slot);
+    }
+    g_refFresh = false;
+    g_refT = now;
+    g_refOk = true;
+}
+
+// F12 убил окно игры: событие в историю, у отслеживаемого окна ставится «проработано» (окно закрыто намеренно)
+static void TrkKilled(const wchar_t* login) {
+    int t = -1, a = -1;
+    wchar_t f[LA_FILE_LEN];
+    f[0] = 0;
+    if (login[0]) for (int i = 0; i < g_trkN; ++i) if (EqNoCase(g_trk[i].login, login)) { t = i; break; }
+    if (t >= 0) { CopyStr(f, g_trk[t].file, LA_FILE_LEN); a = AccByFile(f); }
+    else if (login[0]) a = AccByLogin(login);
+    HistLog(HE_KILL, 0, a >= 0 ? BatchOfIdx(a) + 1 : 0, 0, login, a >= 0 ? g_acc[a].file : NULL);
+    if (t >= 0) { TrkRemove(t); TrkClosed(f, GetTickCount()); }
+}
+
+static void TrkTick() {
+    if (TrkRefreshRunning()) {
+        DWORD now = GetTickCount();
+        for (int t = g_trkN - 1; t >= 0; --t) {
+            if (TrkRunning(g_trk[t].login)) { g_trk[t].st = 2; continue; }
+            if (g_trk[t].st == 2) {                             // окно пропало, а F12 по нему не нажимали (убитые сняты в TrkKilled): вылет, обрыв, закрыто вручную
+                wchar_t f[LA_FILE_LEN], lg[LA_LOGIN_LEN];
+                CopyStr(f, g_trk[t].file, LA_FILE_LEN);
+                CopyStr(lg, g_trk[t].login, LA_LOGIN_LEN);
+                TrkRemove(t);
+                HistGone(0, lg, f);                             // только в историю: отметка «проработано» НЕ ставится
+                if (g_sess != 2) { g_refT = now; g_refOk = true; g_refFresh = true; }   // странный интервал в прогноз не берём
+            } else if ((DWORD)(now - g_trk[t].t) > 120000u) {   // окно так и не появилось (сбой запуска или логин не определился)
+                LogMsg("track: window not seen within 2 min, not marked");
+                HistGone(1, g_trk[t].login, g_trk[t].file);
+                TrkRemove(t);
+            }
+        }
+    }
+    if (g_sess == 2 && g_rsN == 0) { g_sess = 0; SessSave(); }
+    if (g_sess == 1 && !g_lqOn && g_rsN == 0 && g_trkN == 0) {
+        g_sess = 0;
+        SessSave();
+        HistLog(HE_END, 0, 0, 0, NULL, NULL);
+        ShowToast(L"Умный запуск завершён: все окна закрыты");
+        SessPlateRefresh();
+    }
+    if (g_trkN == 0 && g_sess != 1) KillTimer(g_hwnd, TIMER_TRK);
+}
+
+// Суточный сброс отметок. Проверяется при старте, раз в 30 с (вместе с обрезкой памяти) и при показе меню: если программа
+// не работала в назначенное время, сброс выполнится сразу при первой проверке. Отдельного таймера нет.
+static void ResetCheck() {
+    if (!g_marksOn) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int day = DaySerial(st.wYear, st.wMonth, st.wDay), nm = st.wHour * 60 + st.wMinute;
+    int sched = ResetSched(day, nm, g_resetMin);
+    if (g_lastReset <= 0) { g_lastReset = sched; SaveMarksIni(); return; }          // первый запуск функции: сбрасывать нечего
+    if (!ResetDue(day, nm, g_resetMin, g_lastReset)) return;
+    g_lastReset = sched;
+    DoneClear();
+    SaveDoneIni();
+    SaveMarksIni();
+    wchar_t t[96], hm[8];
+    t[0] = 0;
+    Cat(t, 96, L"Галочки пачек и персонажей сброшены. Ресет в ");
+    FmtHM(hm, 8, g_resetMin);
+    Cat(t, 96, hm);
+    ShowToast(t);
+}
+
+// Пункты умного запуска в меню трея (во время сессии или паузы)
+static void SessMenu(HMENU m) {
+    wchar_t t[LA_LBL];
+    t[0] = 0;
+    if (g_sess == 1) {
+        if (g_lqOn) {
+            Cat(t, LA_LBL, L"Пауза умного запуска (осталось ");
+            AddNum(t, LA_LBL, (unsigned)(g_lqN - g_lqPos));
+            if (g_lqBlocked) Cat(t, LA_LBL, L"; ждёт: закройте готовые окна или освободите ОЗУ");
+            Cat(t, LA_LBL, L")");
+            AppendMenuW(m, MF_STRING, ID_SPAUSE, t);
+        }
+    } else if (g_rsN > 0 && g_rs[0] >= 0 && g_rs[0] < g_accN) {
+        Cat(t, LA_LBL, L"Продолжить умный запуск (осталось ");
+        AddNum(t, LA_LBL, (unsigned)g_rsN);
+        Cat(t, LA_LBL, L", дальше ");
+        EscAmp(t, LA_LBL, g_acc[g_rs[0]].login);
+        Cat(t, LA_LBL, L")");
+        AppendMenuW(m, MF_STRING, ID_RESUME, t);
+    }
+    AppendMenuW(m, MF_STRING, ID_SCANCEL, L"Отменить умный запуск");
+}
+
+// ---- окно настроек плашки ----
+struct InCtx {
+    DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
+    unsigned mask;             // выбранные поля
+    unsigned flags;            // бит 0 — включена, 1 — поверх всех окон, 2 — как у уведомлений
+    int pos;                   // выбранное положение
+};
+
+static bool InGet(const InCtx* c, int id) {
+    return id < IDC_IN_F0 ? ((c->flags >> (id - IDC_IN_ON)) & 1u) != 0 : ((c->mask >> (id - IDC_IN_F0)) & 1u) != 0;
+}
+
+static void InSet(InCtx* c, int id, bool on) {
+    unsigned* v = id < IDC_IN_F0 ? &c->flags : &c->mask;
+    unsigned bit = 1u << (id < IDC_IN_F0 ? id - IDC_IN_ON : id - IDC_IN_F0);
+    if (on) *v |= bit; else *v &= ~bit;
+}
+
+static bool InIsCheck(int id) { return (id >= IDC_IN_ON && id <= IDC_IN_LINK) || (id >= IDC_IN_F0 && id < IDC_IN_F0 + 8); }
+
+static void InCost(HWND d, const InCtx* c) {
+    wchar_t t[400];
+    InfoCostText(t, 400, (c->flags & 1u) != 0, c->mask, &g_cost, g_costKb, g_costKbOk);
+    SetDlgItemTextW(d, IDC_IN_COST, t);
+}
+
+// Галочка тёмной темы (как у «Минимум графики перед запуском»)
+static void DrawDarkCheck(const DRAWITEMSTRUCT* di, bool on) {
+    HDC dc = di->hDC;
+    RECT rc = di->rcItem;
+    wchar_t t[64];
+    int n = GetWindowTextW(di->hwndItem, t, 64);
+    if (n < 0) n = 0;
+    HGDIOBJ oldFont = NULL;
+    HFONT f = reinterpret_cast<HFONT>(SendMessageW(di->hwndItem, WM_GETFONT, 0, 0));
+    if (f) oldFont = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, CL_TEXT);
+    HBRUSH b = CreateSolidBrush(CL_BG);
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+    const int S = 14;
+    int bx = rc.left + 2, by = (rc.top + rc.bottom - S) / 2 + 1;
+    HBRUSH fb = CreateSolidBrush(on ? CL_ACCENT : CL_EDIT);
+    HPEN pen = CreatePen(PS_SOLID, 1, on ? CL_ACCENT : CL_EDGE_HOT);
+    HGDIOBJ ob = SelectObject(dc, fb);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, bx, by, bx + S, by + S, 5, 5);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+    DeleteObject(fb);
+    if (on) {
+        HPEN cp = CreatePen(PS_SOLID, 2, CL_TEXT);
+        HGDIOBJ oc = SelectObject(dc, cp);
+        MoveToEx(dc, bx + 3, by + 7, NULL);
+        LineTo(dc, bx + 6, by + 10);
+        LineTo(dc, bx + 11, by + 4);
+        SelectObject(dc, oc);
+        DeleteObject(cp);
+    }
+    RECT tr = rc;
+    tr.left = bx + S + 8;
+    DrawTextW(dc, t, n, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (di->itemState & ODS_FOCUS) DrawFocusRect(dc, &tr);
+    if (oldFont) SelectObject(dc, oldFont);
+}
+
+static INT_PTR CALLBACK InProc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    InCtx* c = reinterpret_cast<InCtx*>(CtxOf(d));
+    INT_PTR res = 0;
+    if (m == WM_INITDIALOG) {
+        c = reinterpret_cast<InCtx*>(l);
+        SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
+        if (c->d.dark) {
+            DarkInit(d, &c->d);
+            SendMessageW(d, DM_SETDEFID, IDOK, 0);
+        } else {
+            for (int id = IDC_IN_ON; id <= IDC_IN_F0 + 7; ++id)
+                if (InIsCheck(id)) CheckDlgButton(d, id, InGet(c, id) ? BST_CHECKED : BST_UNCHECKED);
+        }
+        InCost(d, c);
+        return TRUE;
+    }
+    if (m == WM_CTLCOLORSTATIC && c && GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_IN_H1) {   // серое пояснение
+        HDC dc = reinterpret_cast<HDC>(w);
+        if (c->d.dark) {
+            SetTextColor(dc, RGB(150, 150, 150));
+            SetBkColor(dc, CL_BG);
+            return (INT_PTR)c->d.bg;
+        }
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkMode(dc, TRANSPARENT);
+        return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
+    }
+    if (c && DarkColors(d, m, w, &res)) return res;
+    switch (m) {
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* di = reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        if (!c) return FALSE;
+        if (di->CtlID == IDC_IN_POS) {
+            c->d.pos = (c->flags & 4u) ? g_toastPos : c->pos;     // при «как у уведомлений» схема показывает их положение
+            DrawPosPicker(di, &c->d);
+            return TRUE;
+        }
+        if (c->d.dark) {
+            if (InIsCheck((int)di->CtlID)) DrawDarkCheck(di, InGet(c, (int)di->CtlID));
+            else DrawDarkItem(di, &c->d);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_DESTROY:
+        if (c) DarkFree(&c->d);
+        return FALSE;
+    case WM_COMMAND: {
+        if (!c) break;
+        int id = LOWORD(w);
+        if (InIsCheck(id)) {
+            if (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED) {
+                if (c->d.dark) {
+                    InSet(c, id, !InGet(c, id));
+                    InvalidateRect(GetDlgItem(d, id), NULL, TRUE);
+                } else {
+                    InSet(c, id, IsDlgButtonChecked(d, id) == BST_CHECKED);
+                }
+                if (id == IDC_IN_LINK) InvalidateRect(GetDlgItem(d, IDC_IN_POS), NULL, TRUE);
+                InCost(d, c);
+            }
+            return TRUE;
+        }
+        switch (id) {
+        case IDC_IN_POS:
+            if (HIWORD(w) == STN_CLICKED && !(c->flags & 4u)) {
+                POINT pt;
+                GetCursorPos(&pt);
+                HWND ph = GetDlgItem(d, IDC_IN_POS);
+                ScreenToClient(ph, &pt);
+                RECT cr;
+                GetClientRect(ph, &cr);
+                c->pos = PosAt(cr.right, cr.bottom, pt.x, pt.y);
+                InvalidateRect(ph, NULL, TRUE);
+            }
+            return TRUE;
+        case IDOK:
+            g_infoOn = (c->flags & 1u) != 0;
+            g_infoTop = (c->flags & 2u) != 0;
+            g_infoLink = (c->flags & 4u) != 0;
+            g_infoPos = c->pos;
+            g_infoFields = c->mask;
+            SaveInfoIni();
+            EndDialog(d, 1);
+            return TRUE;
+        case IDCANCEL:
+            EndDialog(d, 0);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+static void OpenInfo(HWND owner) {
+    InCtx c;
+    c.d.dark = IsDarkNow();
+    c.d.bg = NULL;
+    c.d.edit = NULL;
+    c.d.sel = 0;
+    c.d.pos = 0;
+    c.d.mingfx = 0;
+    c.d.text = NULL;
+    c.d.icon = 0;
+    c.d.ask = 0;
+    c.mask = g_infoFields;
+    c.flags = (g_infoOn ? 1u : 0u) | (g_infoTop ? 2u : 0u) | (g_infoLink ? 4u : 0u);
+    c.pos = g_infoPos;
+    const bool dk = c.d.dark;
+    const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    const DWORD CHK = BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX);
+    alignas(4) WORD buf[1000];
+    WORD* p = buf;
+    PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+    PutD(p, 0);
+    PutW(p, 18);                                  // число элементов
+    PutW(p, 0); PutW(p, 0); PutW(p, 300); PutW(p, 258);
+    PutW(p, 0); PutW(p, 0);
+    PutS(p, L"Плашка окна");
+    PutW(p, 8); PutS(p, L"MS Shell Dlg");
+    PutItem(p, buf, CHK, 8, 8, 284, 11, IDC_IN_ON, 0x0080, L"Показывать плашку окна");
+    PutItem(p, buf, CHK, 8, 21, 284, 11, IDC_IN_TOP, 0x0080, L"Поверх всех окон");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 38, 284, 10, 0xFFFF, 0x0082, L"Что показывать:");
+    static const wchar_t* const FN[8] = { L"Логин", L"Ник персонажа", L"Пароль", L"Время запуска",
+                                          L"Время работы", L"ОЗУ выделено", L"ОЗУ физически", L"ЦП (% ядра)" };
+    for (int i = 0; i < 8; ++i)
+        PutItem(p, buf, CHK, (i < 4) ? 14 : 154, 50 + (i % 4) * 12, (i < 4) ? 130 : 138, 11, (WORD)(IDC_IN_F0 + i), 0x0080, FN[i]);
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 104, 130, 10, 0xFFFF, 0x0082, L"Расположение:");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOTIFY, 8, 116, 128, 66, IDC_IN_POS, 0x0082, L"");
+    PutItem(p, buf, CHK, 150, 116, 146, 11, IDC_IN_LINK, 0x0080, L"Как у уведомлений");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 150, 130, 146, 52, IDC_IN_H1, 0x0082,
+            L"Пароль выводится на экран открытым текстом. Без «Поверх всех окон» плашка видна только там, "
+            L"где её не закрывает окно игры.");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 188, 284, 44, IDC_IN_COST, 0x0082, L"");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 176, 238, 54, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 234, 238, 54, 15, IDCANCEL, 0x0080, L"Отмена");
+    if (DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, InProc, reinterpret_cast<LPARAM>(&c)) == 1)
+        InfoApply();                              // применяется сразу: подписка, плашка, таймер — по новым настройкам
+}
+
+// ---------- окно «История запусков» ----------
+// Два режима: «События» (список с фильтрами по типу и периоду) и «Сегодня по аккаунтам» (последний статус каждого аккаунта
+// с момента последнего сброса отметок + кнопка ручной отметки «проработано»). Файл читается при открытии (последние HV_MAX
+// событий, не старше срока хранения) и после ручной отметки; память под список занята только пока окно открыто.
+#define HV_MAX 2000
+static HEv g_hv[HV_MAX];
+static int  g_hvN;
+static bool g_hiOpen;
+static const int HI_TABS_EV[3] = { 58, 150, 235 };           // колонки списка событий (единицы диалога)
+static const int HI_TABS_ST[2] = { 96, 215 };                // колонки списка аккаунтов
+
+struct HiCtx {
+    DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
+    int mode;                  // 0 — события, 1 — сегодня по аккаунтам
+    unsigned fmask;            // выбранные группы фильтра (биты 0..5)
+    int period;                // 0 всё время, 1 сегодня, 2 7 дней
+};
+
+static bool HiIsCheck(int id) { return id >= IDC_HI_F0 && id < IDC_HI_F0 + 6; }
+
+static void HiButtons(HWND d, const HiCtx* c) {
+    SetDlgItemTextW(d, IDC_HI_M1, c->mode == 0 ? L"» События «" : L"События");
+    SetDlgItemTextW(d, IDC_HI_M2, c->mode == 1 ? L"» Сегодня по аккаунтам «" : L"Сегодня по аккаунтам");
+    wchar_t t[40];
+    t[0] = 0;
+    Cat(t, 40, L"Период: ");
+    Cat(t, 40, c->period == 1 ? L"сегодня" : c->period == 2 ? L"7 дней" : L"всё время");
+    SetDlgItemTextW(d, IDC_HI_PER, t);
+    const int sh = c->mode == 0 ? SW_SHOW : SW_HIDE;
+    for (int id = IDC_HI_F0; id <= IDC_HI_PER; ++id) ShowWindow(GetDlgItem(d, id), sh);   // фильтры нужны только списку событий
+    EnableWindow(GetDlgItem(d, IDC_HI_MARK), c->mode == 1);
+    const int ids[4] = { IDC_HI_M1, IDC_HI_M2, IDC_HI_PER, IDC_HI_MARK };
+    for (int i = 0; i < 4; ++i) InvalidateRect(GetDlgItem(d, ids[i]), NULL, TRUE);       // самодельные кнопки перерисовать
+}
+
+static void HiHint(HWND d, const HiCtx* c) {
+    wchar_t t[300], hm[8];
+    t[0] = 0;
+    if (c->mode == 0) {
+        Cat(t, 300, L"Время местное. Хранятся события за ");
+        AddNum(t, 300, (unsigned)g_histDays);
+        Cat(t, 300, L" дн., файл до ");
+        AddNum(t, 300, (unsigned)g_histKb);
+        Cat(t, 300, L" КБ. В списке — не больше ");
+        AddNum(t, 300, (unsigned)HV_MAX);
+        Cat(t, 300, L" последних событий.");
+    } else {
+        FmtHM(hm, 8, g_resetMin);
+        Cat(t, 300, L"Статус — по событиям с последнего сброса отметок (");
+        Cat(t, 300, hm);
+        Cat(t, 300, L"). Выберите аккаунт и нажмите кнопку, чтобы поставить или снять отметку «проработано» вручную.");
+    }
+    SetDlgItemTextW(d, IDC_HI_HINT, t);
+}
+
+static void HiFill(HWND d, HiCtx* c, bool keepSel) {
+    HWND lb = GetDlgItem(d, IDC_HI_LIST);
+    int sel = keepSel ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : -1;
+    SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    const unsigned nowT = NowLocalSec();
+    wchar_t line[260];
+    if (c->mode == 0) {
+        SendMessageW(lb, LB_SETTABSTOPS, 3, reinterpret_cast<LPARAM>(HI_TABS_EV));
+        const unsigned from = HistPeriodFrom(c->period, nowT);
+        for (int i = g_hvN - 1; i >= 0; --i) {               // новые сверху
+            if (g_hv[i].t < from || !HistFilterOk(c->fmask, g_hv[i].type)) continue;
+            HistFmtEvent(line, 260, g_hv[i]);
+            SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line));
+        }
+    } else {
+        SendMessageW(lb, LB_SETTABSTOPS, 2, reinterpret_cast<LPARAM>(HI_TABS_ST));
+        const unsigned since = HistTodayFrom(nowT, g_resetMin);
+        for (int i = 0; i < g_accN; ++i) {                   // номер строки = номер записи списка запуска
+            wchar_t st[96], num[12];
+            int k = HistLastFor(g_hv, g_hvN, HistHash(g_acc[i].file), since);
+            HistFmtStatus(st, 96, k >= 0 ? &g_hv[k] : NULL, nowT);
+            line[0] = 0;
+            int b = BatchOfIdx(i);
+            if (b < 0) {
+                Cat(line, 260, L"[отдельно] ");
+            } else {
+                UtoW(num, (unsigned)(b + 1));
+                Cat(line, 260, L"[");
+                Cat(line, 260, num);
+                Cat(line, 260, L"] ");
+            }
+            Cat(line, 260, g_acc[i].login);
+            Cat(line, 260, L"\t");
+            Cat(line, 260, st);
+            Cat(line, 260, L"\t");
+            Cat(line, 260, AccDone(i) ? L"проработан" : L"не отмечен");
+            SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line));
+        }
+        if (sel >= g_accN) sel = g_accN - 1;
+        if (sel >= 0) SendMessageW(lb, LB_SETCURSEL, (WPARAM)sel, 0);
+    }
+    SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(lb, NULL, TRUE);
+    HiHint(d, c);
+    HiButtons(d, c);
+}
+
+static INT_PTR CALLBACK HiProc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    HiCtx* c = reinterpret_cast<HiCtx*>(CtxOf(d));
+    INT_PTR res = 0;
+    if (m == WM_INITDIALOG) {
+        c = reinterpret_cast<HiCtx*>(l);
+        SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
+        if (c->d.dark) {
+            DarkInit(d, &c->d);
+            SendMessageW(d, DM_SETDEFID, IDOK, 0);
+            HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+            SetWindowThemeFn swt = ux ? reinterpret_cast<SetWindowThemeFn>((void*)GetProcAddress(ux, "SetWindowTheme")) : NULL;
+            if (swt) swt(GetDlgItem(d, IDC_HI_LIST), L"DarkMode_Explorer", NULL);
+        } else {
+            for (int id = IDC_HI_F0; id < IDC_HI_F0 + 6; ++id)
+                CheckDlgButton(d, id, ((c->fmask >> (id - IDC_HI_F0)) & 1u) ? BST_CHECKED : BST_UNCHECKED);
+        }
+        SetDlgItemInt(d, IDC_HI_KB, (UINT)g_histKb, FALSE);
+        SetDlgItemInt(d, IDC_HI_DAYS, (UINT)g_histDays, FALSE);
+        SendDlgItemMessageW(d, IDC_HI_KB, EM_LIMITTEXT, 4, 0);
+        SendDlgItemMessageW(d, IDC_HI_DAYS, EM_LIMITTEXT, 4, 0);
+        g_hvN = HistLoad(g_hv, HV_MAX);
+        HiFill(d, c, false);
+        return TRUE;
+    }
+    if (m == WM_CTLCOLORSTATIC && c && GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_HI_HINT) {   // серое пояснение
+        HDC dc = reinterpret_cast<HDC>(w);
+        if (c->d.dark) {
+            SetTextColor(dc, RGB(150, 150, 150));
+            SetBkColor(dc, CL_BG);
+            return (INT_PTR)c->d.bg;
+        }
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkMode(dc, TRANSPARENT);
+        return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
+    }
+    if (c && DarkColors(d, m, w, &res)) return res;
+    switch (m) {
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* di = reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        if (!c || !c->d.dark) return FALSE;
+        if (HiIsCheck((int)di->CtlID)) DrawDarkCheck(di, ((c->fmask >> (di->CtlID - IDC_HI_F0)) & 1u) != 0);
+        else DrawDarkItem(di, &c->d);
+        return TRUE;
+    }
+    case WM_DESTROY:
+        if (c) DarkFree(&c->d);
+        return FALSE;
+    case WM_COMMAND: {
+        if (!c) break;
+        int id = LOWORD(w);
+        if (HiIsCheck(id)) {
+            if (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED) {
+                unsigned bit = 1u << (id - IDC_HI_F0);
+                if (c->d.dark) {
+                    c->fmask ^= bit;
+                    InvalidateRect(GetDlgItem(d, id), NULL, TRUE);
+                } else {
+                    if (IsDlgButtonChecked(d, id) == BST_CHECKED) c->fmask |= bit; else c->fmask &= ~bit;
+                }
+                HiFill(d, c, false);
+            }
+            return TRUE;
+        }
+        switch (id) {
+        case IDC_HI_M1:
+        case IDC_HI_M2:
+            c->mode = (id == IDC_HI_M2) ? 1 : 0;
+            HiFill(d, c, false);
+            return TRUE;
+        case IDC_HI_PER:
+            c->period = (c->period + 1) % 3;
+            HiFill(d, c, false);
+            return TRUE;
+        case IDC_HI_MARK: {                                  // ручная отметка: исправляет ошибки автоматики
+            if (c->mode != 1) return TRUE;
+            int sel = (int)SendDlgItemMessageW(d, IDC_HI_LIST, LB_GETCURSEL, 0, 0);
+            if (sel < 0 || sel >= g_accN) { ShowMsg(d, L"Выберите аккаунт в списке.", MB_ICONINFORMATION); return TRUE; }
+            if (!g_marksOn) {
+                ShowMsg(d, L"Отметки выключены. Включите «Отмечать галочками запущенные и закрытые окна» в «Настройках».", MB_ICONWARNING);
+                return TRUE;
+            }
+            const bool was = AccDone(sel);
+            if (was) DoneRemove(g_acc[sel].file); else DoneAdd(g_acc[sel].file);
+            SaveDoneIni();
+            HistLog(HE_MARK, was ? 1 : 0, BatchOfIdx(sel) + 1, 0, g_acc[sel].login, g_acc[sel].file);
+            g_hvN = HistLoad(g_hv, HV_MAX);                  // новое событие сразу попадает в статус
+            HiFill(d, c, true);
+            return TRUE;
+        }
+        case IDOK: {                                         // «Сохранить»: размер и срок хранения журнала
+            BOOL ok1 = FALSE, ok2 = FALSE;
+            UINT kb = GetDlgItemInt(d, IDC_HI_KB, &ok1, FALSE), dy = GetDlgItemInt(d, IDC_HI_DAYS, &ok2, FALSE);
+            if (!ok1 || !ok2 || kb < (UINT)HIST_MIN_KB || kb > (UINT)HIST_MAX_KB || dy < 1 || dy > (UINT)HIST_MAX_DAYS) {
+                wchar_t t[160];
+                t[0] = 0;
+                Cat(t, 160, L"Размер журнала: от ");
+                AddNum(t, 160, HIST_MIN_KB); Cat(t, 160, L" до "); AddNum(t, 160, HIST_MAX_KB);
+                Cat(t, 160, L" КБ. Срок хранения: от 1 до "); AddNum(t, 160, HIST_MAX_DAYS); Cat(t, 160, L" дней.");
+                ShowMsg(d, t, MB_ICONERROR);
+                return TRUE;
+            }
+            g_histKb = (int)kb;
+            g_histDays = (int)dy;
+            SaveHistIni();
+            HistMaintain();                                  // лимиты могли уменьшиться: применяем сразу
+            EndDialog(d, 1);
+            return TRUE;
+        }
+        case IDCANCEL:
+            EndDialog(d, 0);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+static void OpenHistory(HWND owner) {
+    if (g_hiOpen) return;
+    g_hiOpen = true;
+    HiCtx c;
+    c.d.dark = IsDarkNow();
+    c.d.bg = NULL;
+    c.d.edit = NULL;
+    c.d.sel = 0;
+    c.d.pos = 0;
+    c.d.mingfx = 0;
+    c.d.marks = 0;
+    c.d.text = NULL;
+    c.d.icon = 0;
+    c.d.ask = 0;
+    c.mode = 0;
+    c.fmask = HF_ALL;
+    c.period = 0;
+    const bool dk = c.d.dark;
+    const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    const DWORD BTN2 = BTN | (dk ? BS_OWNERDRAW : 0);
+    const DWORD CHK = BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX);
+    alignas(4) WORD buf[900];
+    WORD* p = buf;
+    PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+    PutD(p, 0);
+    PutW(p, 18);                                  // число элементов
+    PutW(p, 0); PutW(p, 0); PutW(p, 340); PutW(p, 254);
+    PutW(p, 0); PutW(p, 0);
+    PutS(p, L"История запусков");
+    PutW(p, 8); PutS(p, L"MS Shell Dlg");
+    PutItem(p, buf, BTN2, 8, 6, 100, 14, IDC_HI_M1, 0x0080, L"» События «");
+    PutItem(p, buf, BTN2, 112, 6, 150, 14, IDC_HI_M2, 0x0080, L"Сегодня по аккаунтам");
+    static const wchar_t* const HN[6] = { L"Запуск окна", L"Запуск пачки", L"Отмена запуска",
+                                          L"Убийство F12", L"Пропало само", L"Ручные отметки" };
+    for (int i = 0; i < 6; ++i)
+        PutItem(p, buf, CHK, 8 + (i % 3) * 92, 24 + (i / 3) * 13, 90, 11, (WORD)(IDC_HI_F0 + i), 0x0080, HN[i]);
+    PutItem(p, buf, BTN2, 8, 50, 150, 14, IDC_HI_PER, 0x0080, L"Период: всё время");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_USETABSTOPS,
+            8, 68, 324, 118, IDC_HI_LIST, 0x0083, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 190, 324, 20, IDC_HI_HINT, 0x0082, L"");
+    PutItem(p, buf, BTN2 | WS_DISABLED, 8, 213, 200, 14, IDC_HI_MARK, 0x0080, L"Поставить / снять отметку «проработано»");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 235, 72, 10, 0xFFFF, 0x0082, L"Макс. размер, КБ:");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 82, 232, 32, 13, IDC_HI_KB, 0x0081, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 122, 235, 60, 10, 0xFFFF, 0x0082, L"Хранить, дней:");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER, 184, 232, 28, 13, IDC_HI_DAYS, 0x0081, L"");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 226, 231, 52, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN2, 282, 231, 50, 15, IDCANCEL, 0x0080, L"Закрыть");
+    SetForegroundWindow(owner);
+    DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, HiProc, reinterpret_cast<LPARAM>(&c));
+    g_hvN = 0;
+    g_hiOpen = false;
+    Trim();
+}
+
 // ---------- окно настроек ----------
 static void BrowseForFolder(HWND d) {
     wchar_t cur[MAX_PATH], res[MAX_PATH];
@@ -3742,8 +5725,26 @@ static void SaveSettings(HWND d) {
                    L"C:\\Program Files\\Comeback146.pw\\element", MB_ICONERROR);
         return;                                   // окно остаётся открытым
     }
+    wchar_t rt[16];
+    GetDlgItemTextW(d, IDC_RESET, rt, 16);
+    { wchar_t* a = rt; while (*a == L' ') ++a; wchar_t* o = rt; while (*a) *o++ = *a++; *o = 0; while (o > rt && o[-1] == L' ') *--o = 0; }
+    int resetMin = ParseHM(rt);
+    if (resetMin < 0) {
+        ShowMsg(d, L"Время сброса отметок укажите как ЧЧ:ММ, например 00:01.", MB_ICONERROR);
+        return;                                   // окно остаётся открытым
+    }
     DarkCtx* c = CtxOf(d);
     if (c) { g_theme = c->sel; g_toastPos = c->pos; }   // тема и положение уведомлений применятся при следующем показе
+    if (c) {                                            // до OfferLaunchScan: SaveLaunch пишет то же значение
+        g_minGfx = c->mingfx != 0;
+        if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"mingfx", g_minGfx ? L"1" : L"0", g_ini);
+        g_marksOn = c->marks != 0;
+        g_expandTop = c->expand != 0;
+        if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"expandtop", g_expandTop ? L"1" : L"0", g_ini);
+    }
+    g_resetMin = resetMin;
+    SaveMarksIni();
+    ResetCheck();                                       // время сброса или включение функции могли сделать сброс «просроченным»
     wchar_t oldDir[MAX_PATH];
     CopyStr(oldDir, g_dir, MAX_PATH);
     CleanPath(oldDir);
@@ -3760,6 +5761,231 @@ static void SaveSettings(HWND d) {
     EndDialog(d, 1);
 }
 
+static const wchar_t* KillModeLabel(int k) {
+    return k == 1 ? L"Переключать на: первое по порядку запуска (самое старое)"
+         : k == 2 ? L"Переключать на: последнее по порядку запуска (самое новое)"
+                  : L"Переключать на: следующее после закрытого (по порядку запуска)";
+}
+
+static const wchar_t* KillModeHint(int k) {
+    return k == 1
+        ? L"Первое: всегда самое старое из оставшихся окон (запущенное раньше всех, считая и окна, открытые вручную). "
+          L"Удобно, если вы обрабатываете окна строго с начала очереди: закрыли одно — сразу перед вами первое из оставшихся."
+        : k == 2
+        ? L"Последнее: всегда самое новое из оставшихся окон (запущенное позже всех). Удобно, если вы обрабатываете окна "
+          L"с конца очереди: закрыли одно — сразу перед вами последнее из оставшихся."
+        : L"Следующее после закрытого: идём по порядку запуска окон. Закрыли окно — выходит вперёд то, что запущено сразу "
+          L"после него; если закрыто самое последнее, выходит самое первое. Удобно, когда окна обрабатываются по очереди, "
+          L"по кругу.";
+}
+
+// ---------- окно «Переключение после F12» ----------
+// Включение, выбор окна и две настройки проверки фокуса после закрытия окна (число проверок и пауза между ними).
+#define IDC_KS_ON    650
+#define IDC_KS_MODE  651
+#define IDC_KS_N     652
+#define IDC_KS_P     653
+#define IDC_KS_H1    654
+#define IDC_KS_H2    655
+#define IDC_KS_H3    656
+#define IDC_KS_H4    657
+#define IDC_KS_SUM   658
+struct KsCtx {
+    DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
+    int on;                    // переключение включено
+    int mode;                  // 0 следующее после закрытого, 1 первое, 2 последнее
+    int n, p;                  // число проверок и пауза, мс (последние верные значения полей)
+    bool sync;                 // поле меняется программой: не реагировать на ввод
+};
+
+static bool KsIsHint(int id) { return id >= IDC_KS_H1 && id <= IDC_KS_H4; }
+
+static void KsRefresh(HWND d, KsCtx* c) {
+    SetDlgItemTextW(d, IDC_KS_MODE, KillModeLabel(c->mode));
+    SetDlgItemTextW(d, IDC_KS_H2, KillModeHint(c->mode));
+    const BOOL en = c->on != 0;
+    EnableWindow(GetDlgItem(d, IDC_KS_MODE), en);
+    EnableWindow(GetDlgItem(d, IDC_KS_N), en);
+    EnableWindow(GetDlgItem(d, IDC_KS_P), en);
+    wchar_t t[240];
+    t[0] = 0;
+    if (!c->on) {
+        Cat(t, 240, L"Переключение выключено: после F12 окно просто закрывается, дальше выбирает Windows.");
+    } else {
+        Cat(t, 240, L"Итого: в обычном случае после закрытия окна уходит одна пауза — ");
+        AddNum(t, 240, c->n >= 2 ? (unsigned)c->p : 0u);
+        Cat(t, 240, L" мс; если Windows перебивает выбор, программа проверяет до ");
+        AddNum(t, 240, (unsigned)c->n);
+        Cat(t, 240, L" раз и теряет не больше ");
+        AddNum(t, 240, (unsigned)((c->n - 1) * c->p));
+        Cat(t, 240, L" мс.");
+    }
+    SetDlgItemTextW(d, IDC_KS_SUM, t);
+    InvalidateRect(GetDlgItem(d, IDC_KS_MODE), NULL, TRUE);
+    InvalidateRect(GetDlgItem(d, IDC_KS_ON), NULL, TRUE);
+}
+
+static void KsReadFields(HWND d, KsCtx* c) {
+    c->n = ReadNum(d, IDC_KS_N, 1, KS_CHECKS_MAX, c->n);
+    c->p = ReadNum(d, IDC_KS_P, KS_PAUSE_MIN, KS_PAUSE_MAX, c->p);
+}
+
+static INT_PTR CALLBACK KsProc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    KsCtx* c = reinterpret_cast<KsCtx*>(CtxOf(d));
+    INT_PTR res = 0;
+    if (m == WM_INITDIALOG) {
+        c = reinterpret_cast<KsCtx*>(l);
+        SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
+        if (c->d.dark) {
+            DarkInit(d, &c->d);
+            SendMessageW(d, DM_SETDEFID, IDOK, 0);
+        } else {
+            CheckDlgButton(d, IDC_KS_ON, c->on ? BST_CHECKED : BST_UNCHECKED);
+        }
+        c->sync = true;
+        SetDlgItemInt(d, IDC_KS_N, (UINT)c->n, FALSE);
+        SetDlgItemInt(d, IDC_KS_P, (UINT)c->p, FALSE);
+        c->sync = false;
+        SendDlgItemMessageW(d, IDC_KS_N, EM_LIMITTEXT, 2, 0);
+        SendDlgItemMessageW(d, IDC_KS_P, EM_LIMITTEXT, 3, 0);
+        KsRefresh(d, c);
+        return TRUE;
+    }
+    if (m == WM_CTLCOLORSTATIC && c && KsIsHint(GetDlgCtrlID(reinterpret_cast<HWND>(l)))) {   // серые пояснения
+        HDC dc = reinterpret_cast<HDC>(w);
+        if (c->d.dark) {
+            SetTextColor(dc, RGB(150, 150, 150));
+            SetBkColor(dc, CL_BG);
+            return (INT_PTR)c->d.bg;
+        }
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkMode(dc, TRANSPARENT);
+        return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
+    }
+    if (c && DarkColors(d, m, w, &res)) return res;
+    switch (m) {
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* di = reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        if (!c || !c->d.dark) return FALSE;
+        if (di->CtlID == IDC_KS_ON) DrawDarkCheck(di, c->on != 0);
+        else DrawDarkItem(di, &c->d);
+        return TRUE;
+    }
+    case WM_DESTROY:
+        if (c) DarkFree(&c->d);
+        return FALSE;
+    case WM_COMMAND: {
+        if (!c) break;
+        switch (LOWORD(w)) {
+        case IDC_KS_ON:
+            if (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED) {
+                if (c->d.dark) c->on = !c->on;
+                else c->on = IsDlgButtonChecked(d, IDC_KS_ON) == BST_CHECKED;
+                KsRefresh(d, c);
+            }
+            return TRUE;
+        case IDC_KS_MODE:
+            c->mode = (c->mode + 1) % 3;
+            KsRefresh(d, c);
+            return TRUE;
+        case IDC_KS_N:
+        case IDC_KS_P:
+            if (HIWORD(w) == EN_CHANGE && !c->sync) { KsReadFields(d, c); KsRefresh(d, c); }
+            return TRUE;
+        case IDOK: {
+            BOOL ok1 = FALSE, ok2 = FALSE;
+            UINT n = GetDlgItemInt(d, IDC_KS_N, &ok1, FALSE), p = GetDlgItemInt(d, IDC_KS_P, &ok2, FALSE);
+            if (!ok1 || !ok2 || n < 1 || n > (UINT)KS_CHECKS_MAX || p < (UINT)KS_PAUSE_MIN || p > (UINT)KS_PAUSE_MAX) {
+                wchar_t t[160];
+                t[0] = 0;
+                Cat(t, 160, L"Число проверок: от 1 до ");
+                AddNum(t, 160, KS_CHECKS_MAX);
+                Cat(t, 160, L". Пауза: от ");
+                AddNum(t, 160, KS_PAUSE_MIN);
+                Cat(t, 160, L" до ");
+                AddNum(t, 160, KS_PAUSE_MAX);
+                Cat(t, 160, L" мс.");
+                ShowMsg(d, t, MB_ICONERROR);
+                return TRUE;
+            }
+            g_killSw = c->on != 0;
+            g_killMode = (c->mode < 0 || c->mode > 2) ? 0 : c->mode;
+            g_killChecks = (int)n;
+            g_killPauseMs = (int)p;
+            SaveIni();
+            EndDialog(d, 1);
+            return TRUE;
+        }
+        case IDCANCEL:
+            EndDialog(d, 0);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+static void OpenKillSwitch(HWND owner) {
+    KsCtx c;
+    c.d.dark = IsDarkNow();
+    c.d.bg = NULL;
+    c.d.edit = NULL;
+    c.d.sel = 0;
+    c.d.pos = 0;
+    c.d.mingfx = 0;
+    c.d.marks = 0;
+    c.d.expand = 0;
+    c.d.text = NULL;
+    c.d.icon = 0;
+    c.d.ask = 0;
+    c.on = g_killSw ? 1 : 0;
+    c.mode = g_killMode;
+    c.n = g_killChecks;
+    c.p = g_killPauseMs;
+    c.sync = false;
+    const bool dk = c.d.dark;
+    const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    const DWORD EDT = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER;
+    const DWORD LBL = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
+    alignas(4) WORD buf[2600];
+    WORD* p = buf;
+    PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+    PutD(p, 0);
+    PutW(p, 14);                                  // число элементов
+    PutW(p, 0); PutW(p, 0); PutW(p, 312); PutW(p, 322);
+    PutW(p, 0); PutW(p, 0);
+    PutS(p, L"Переключение после F12");
+    PutW(p, 8); PutS(p, L"MS Shell Dlg");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 8, 296, 11, IDC_KS_ON, 0x0080,
+            L"После F12 переключать на другое окно игры");
+    PutItem(p, buf, LBL, 8, 21, 296, 38, IDC_KS_H1, 0x0082,
+            L"Выкл: F12 только закрывает окно, а какое окно станет активным, решает сама Windows (обычно то, что было под ним). "
+            L"Вкл: сразу после закрытия окна игры программа выводит вперёд другое окно игры, и вы продолжаете работу без "
+            L"поиска окна мышью. На закрытие других программ по F12 это не влияет.");
+    PutItem(p, buf, LBL, 8, 63, 296, 10, 0xFFFF, 0x0082, L"На какое окно переключать (щелчок меняет вариант):");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 75, 296, 15, IDC_KS_MODE, 0x0080, L"");
+    PutItem(p, buf, LBL, 8, 93, 296, 40, IDC_KS_H2, 0x0082, L"");
+    PutItem(p, buf, LBL, 8, 138, 206, 10, 0xFFFF, 0x0082, L"Проверок фокуса после закрытия окна (1–20):");
+    PutItem(p, buf, EDT, 218, 136, 30, 13, IDC_KS_N, 0x0081, L"");
+    PutItem(p, buf, LBL, 8, 151, 296, 52, IDC_KS_H3, 0x0082,
+            L"Когда закрываемое окно исчезает, Windows сама выбирает, кого активировать, и может перебить выбор программы. "
+            L"Программа проверяет, что нужное окно в фокусе (нужно два верных замера подряд), и при необходимости ставит "
+            L"фокус заново. Больше проверок — надёжнее при тяжёлом окне, которое долго закрывается; меньше — программа "
+            L"быстрее освобождается. 1 — одна проверка без подтверждения. Если фокус иногда «прыгает» на другое окно, "
+            L"увеличьте число. По умолчанию 6.");
+    PutItem(p, buf, LBL, 8, 207, 206, 10, 0xFFFF, 0x0082, L"Пауза между проверками, мс (5–100):");
+    PutItem(p, buf, EDT, 218, 205, 30, 13, IDC_KS_P, 0x0081, L"");
+    PutItem(p, buf, LBL, 8, 220, 296, 38, IDC_KS_H4, 0x0082,
+            L"Сколько ждать между проверками. Windows перебивает фокус не мгновенно, поэтому слишком короткая пауза может "
+            L"не поймать перебивание; длинная — ловит надёжнее, но пока идёт пауза, программа не отвечает на нажатия "
+            L"(в том числе на F12). Если фокус прыгает — попробуйте увеличить паузу. По умолчанию 25 мс.");
+    PutItem(p, buf, LBL, 8, 262, 296, 24, IDC_KS_SUM, 0x0082, L"");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 196, 300, 54, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 254, 300, 54, 15, IDCANCEL, 0x0080, L"Отмена");
+    DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, KsProc, reinterpret_cast<LPARAM>(&c));
+}
+
 static const wchar_t* AutostartLabel() {
     return AutostartExists() ? L"Убрать из автозапуска" : L"Добавить в автозапуск";
 }
@@ -3772,13 +5998,29 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
         SetDlgItemTextW(d, IDC_PATH, g_dir);
         SetDlgItemTextW(d, IDC_AUTOSTART, AutostartLabel());
+        { wchar_t rt[8]; FmtHM(rt, 8, g_resetMin); SetDlgItemTextW(d, IDC_RESET, rt); }
+        SendDlgItemMessageW(d, IDC_RESET, EM_LIMITTEXT, 5, 0);
         if (c->dark) {
             DarkInit(d, c);
             SendMessageW(d, DM_SETDEFID, IDOK, 0);       // у самодельных кнопок Enter = «Сохранить»
         } else {
             CheckRadioButton(d, IDC_TH_SYS, IDC_TH_LIGHT, IDC_TH_SYS + c->sel);
+            CheckDlgButton(d, IDC_MINGFX, c->mingfx ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(d, IDC_MARKS, c->marks ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(d, IDC_EXPAND, c->expand ? BST_CHECKED : BST_UNCHECKED);
         }
         return TRUE;                              // фокус на поле ввода, текст выделен
+    }
+    if (m == WM_CTLCOLORSTATIC && c && GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_EXHINT) {   // серое пояснение
+        HDC dc = reinterpret_cast<HDC>(w);
+        if (c->dark) {
+            SetTextColor(dc, RGB(150, 150, 150));
+            SetBkColor(dc, CL_BG);
+            return (INT_PTR)c->bg;
+        }
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkMode(dc, TRANSPARENT);
+        return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
     }
     if (c && DarkColors(d, m, w, &res)) return res;
     switch (m) {
@@ -3795,6 +6037,39 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         switch (LOWORD(w)) {
         case IDC_BROWSE: BrowseForFolder(d); return TRUE;
         case IDC_LAUNCH: OpenLaunch(d); return TRUE;
+        case IDC_SET_INFO: OpenInfo(d); return TRUE;
+        case IDC_SET_HIST: OpenHistory(d); return TRUE;
+        case IDC_MINGFX:                          // у самодельной кнопки быстрый второй щелчок приходит как BN_DOUBLECLICKED
+            if (c && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED)) {
+                if (c->dark) {
+                    c->mingfx = !c->mingfx;
+                    InvalidateRect(GetDlgItem(d, IDC_MINGFX), NULL, TRUE);
+                } else {
+                    c->mingfx = IsDlgButtonChecked(d, IDC_MINGFX) == BST_CHECKED;
+                }
+            }
+            return TRUE;
+        case IDC_MARKS:
+            if (c && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED)) {
+                if (c->dark) {
+                    c->marks = !c->marks;
+                    InvalidateRect(GetDlgItem(d, IDC_MARKS), NULL, TRUE);
+                } else {
+                    c->marks = IsDlgButtonChecked(d, IDC_MARKS) == BST_CHECKED;
+                }
+            }
+            return TRUE;
+        case IDC_EXPAND:
+            if (c && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED)) {
+                if (c->dark) {
+                    c->expand = !c->expand;
+                    InvalidateRect(GetDlgItem(d, IDC_EXPAND), NULL, TRUE);
+                } else {
+                    c->expand = IsDlgButtonChecked(d, IDC_EXPAND) == BST_CHECKED;
+                }
+            }
+            return TRUE;
+        case IDC_KSET: OpenKillSwitch(d); return TRUE;
         case IDC_TH_SYS: case IDC_TH_DARK: case IDC_TH_LIGHT:
             if (c) {
                 c->sel = LOWORD(w) - IDC_TH_SYS;
@@ -3840,6 +6115,9 @@ static void OpenSettings(HWND owner) {
     ctx.edit = NULL;
     ctx.sel = g_theme;
     ctx.pos = g_toastPos;
+    ctx.mingfx = g_minGfx ? 1 : 0;
+    ctx.marks = g_marksOn ? 1 : 0;
+    ctx.expand = g_expandTop ? 1 : 0;
     ctx.text = NULL;
     ctx.icon = 0;
     ctx.ask = 0;
@@ -3850,8 +6128,8 @@ static void OpenSettings(HWND owner) {
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
-    PutW(p, 13);                                  // число элементов
-    PutW(p, 0); PutW(p, 0); PutW(p, 312); PutW(p, 172);
+    PutW(p, 23);                                  // число элементов
+    PutW(p, 0); PutW(p, 0); PutW(p, 312); PutW(p, 294);
     PutW(p, 0); PutW(p, 0);                       // без меню, стандартный класс окна
     PutS(p, L"Настройки pw_tool");
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
@@ -3866,14 +6144,245 @@ static void OpenSettings(HWND owner) {
     PutItem(p, buf, RAD,                                       14, 84, 134, 11, IDC_TH_LIGHT, 0x0080, L"Светлая");
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 106, 140, 15, IDC_AUTOSTART, 0x0080, L"Добавить в автозапуск");
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 126, 140, 15, IDC_LAUNCH, 0x0080, L"Запуск аккаунтов...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 146, 148, 11, IDC_MINGFX, 0x0080,
+            L"Минимум графики перед запуском");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 162, 296, 11, IDC_MARKS, 0x0080,
+            L"Отмечать галочками запущенные и закрытые окна");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 180, 84, 10, 0xFFFF, 0x0082, L"Сброс отметок в:");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 94, 177, 34, 13, IDC_RESET, 0x0081, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 134, 180, 170, 10, 0xFFFF, 0x0082, L"(ЧЧ:ММ, раз в сутки)");
     PutItem(p, buf, WS_CHILD | WS_VISIBLE, 160, 46, 144, 10, 0xFFFF, 0x0082, L"Расположение уведомлений:");
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOTIFY, 160, 58, 128, 66, IDC_POS, 0x0082, L"");
-    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 196, 150, 54, 15, IDOK, 0x0080, L"Сохранить");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 254, 150, 54, 15, IDCANCEL, 0x0080, L"Отмена");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 160, 128, 144, 15, IDC_SET_INFO, 0x0080, L"Плашка окна...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 160, 145, 144, 15, IDC_SET_HIST, 0x0080, L"История запусков...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 197, 296, 11, IDC_EXPAND, 0x0080,
+            L"Раскрывать пачки в верхнем меню (выбор одного аккаунта)");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 210, 296, 38, IDC_EXHINT, 0x0082,
+            L"Выкл: пачка запускается одним щелчком. Рекомендуется, если вы чаще запускаете пачки целиком. "
+            L"Вкл: пачка раскрывается списком («Запустить всю пачку» и аккаунты по одному). Рекомендуется, "
+            L"если чаще запускаете отдельные аккаунты. «Начать умный запуск всех пачек» от настройки не зависит.");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 252, 296, 15, IDC_KSET, 0x0080, L"Переключение после F12...");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 196, 272, 54, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 254, 272, 54, 15, IDCANCEL, 0x0080, L"Отмена");
     SetForegroundWindow(owner);
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, DlgProc,
                             reinterpret_cast<LPARAM>(&ctx));
     g_dlgOpen = false;
+}
+
+// ---------- следующее окно ----------
+// По клавише переключает окна игры по кругу в порядке запуска (по времени создания процесса, поэтому учитываются и окна,
+// открытые вручную). Список строится только в момент нажатия: в простое нет ни таймеров, ни хранимого списка.
+// Следующим считается процесс после активного; если активно не окно игры — возврат на последнее выбранное, иначе первое.
+
+static bool BornBefore(ULONGLONG ta, DWORD pa, ULONGLONG tb, DWORD pb) { return ta < tb || (ta == tb && pa < pb); }
+
+static int FirstIdx(const ULONGLONG* born, const DWORD* pid, int n) {
+    int first = -1;
+    for (int i = 0; i < n; ++i)
+        if (first < 0 || BornBefore(born[i], pid[i], born[first], pid[first])) first = i;
+    return first;
+}
+
+// Следующий по порядку запуска после (refBorn, refPid): самый ранний из более поздних, иначе первый; -1 — список пуст
+static int NextAfter(const ULONGLONG* born, const DWORD* pid, int n, ULONGLONG refBorn, DWORD refPid) {
+    int next = -1;
+    for (int i = 0; i < n; ++i)
+        if (BornBefore(refBorn, refPid, born[i], pid[i]) &&
+            (next < 0 || BornBefore(born[i], pid[i], born[next], pid[next]))) next = i;
+    return next >= 0 ? next : FirstIdx(born, pid, n);
+}
+
+// Индекс окна, на которое переключаться; -1 — окон нет
+static int CycleNext(const ULONGLONG* born, const DWORD* pid, int n, DWORD cur, DWORD last) {
+    int ci = -1, li = -1;
+    for (int i = 0; i < n; ++i) {
+        if (pid[i] == cur) ci = i;
+        if (pid[i] == last) li = i;
+    }
+    if (ci < 0) return li >= 0 ? li : FirstIdx(born, pid, n);
+    return NextAfter(born, pid, n, born[ci], pid[ci]);
+}
+
+struct GameWins { int n; DWORD pid[MAX_CLIENTS]; HWND wnd[MAX_CLIENTS]; };
+
+// Для каждого процесса игры берётся первое (верхнее) видимое окно без владельца
+static BOOL CALLBACK GameWinProc(HWND h, LPARAM lp) {
+    GameWins* g = reinterpret_cast<GameWins*>(lp);
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    for (int i = 0; i < g->n; ++i)
+        if (g->pid[i] == pid) { if (!g->wnd[i]) g->wnd[i] = h; break; }
+    return TRUE;
+}
+
+// Собирает окна игры (без процесса skipPid и без процессов без окна) в g и их время создания в born; возвращает число
+static int CollectGames(GameWins& g, ULONGLONG* born, DWORD skipPid) {
+    g.n = FindTargets(g.pid);
+    for (int i = 0; i < g.n; ++i) g.wnd[i] = NULL;
+    if (g.n > 0) EnumWindows(GameWinProc, reinterpret_cast<LPARAM>(&g));
+    int m = 0;
+    for (int i = 0; i < g.n; ++i) {
+        if (!g.wnd[i] || g.pid[i] == skipPid) continue;
+        g.pid[m] = g.pid[i];
+        g.wnd[m] = g.wnd[i];
+        born[m] = 0;                                      // время недоступно: такие окна идут первыми, по PID
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g.pid[m]);
+        if (h) {
+            FILETIME cr, ex, kr, us;
+            if (GetProcessTimes(h, &cr, &ex, &kr, &us)) born[m] = FtU(cr);
+            CloseHandle(h);
+        }
+        ++m;
+    }
+    return m;
+}
+
+// Вывод окна вперёд. Если Windows отказала (после хука F12 у программы может не быть права), присоединяемся
+// к потоку активного окна на время вызова — обычный приём, клавиш в игру не отправляется.
+static bool FocusWin(HWND h) {
+    if (SetForegroundWindow(h)) return true;
+    HWND fg = GetForegroundWindow();
+    DWORD ft = fg ? GetWindowThreadProcessId(fg, NULL) : 0, me = GetCurrentThreadId();
+    bool at = ft && ft != me && AttachThreadInput(me, ft, TRUE);
+    BringWindowToTop(h);
+    bool ok = SetForegroundWindow(h) != 0;
+    if (at) AttachThreadInput(me, ft, FALSE);
+    return ok;
+}
+
+static void ActivateGame(HWND h, DWORD pid) {
+    g_nextPid = pid;
+    if (IsIconic(h)) ShowWindowAsync(h, SW_RESTORE);      // Async: зависшее (грузящееся) окно не блокирует программу
+    if (!FocusWin(h)) LogMsg("next window: SetForegroundWindow refused");
+}
+
+static void SwitchNextWindow() {
+    GameWins g;
+    ULONGLONG born[MAX_CLIENTS];
+    int m = CollectGames(g, born, 0);
+    int k = CycleNext(born, g.pid, m, TargetPid(GetForegroundWindow()), g_nextPid);
+    if (k < 0) { ShowToast(L"Окна игры не найдены"); return; }
+    ActivateGame(g.wnd[k], g.pid[k]);
+}
+
+// Цель переключения после F12 по режиму: 0 — следующее после убитого (refBorn, refPid), 1 — первое по порядку запуска,
+// 2 — последнее. Убитый процесс в списке уже исключён. -1 — других окон нет.
+static int KillPick(const ULONGLONG* born, const DWORD* pid, int n, ULONGLONG refBorn, DWORD refPid, int mode) {
+    if (n <= 0) return -1;
+    if (mode == 1) return FirstIdx(born, pid, n);
+    if (mode == 2) {
+        int last = 0;
+        for (int i = 1; i < n; ++i) if (BornBefore(born[last], pid[last], born[i], pid[i])) last = i;
+        return last;
+    }
+    return NextAfter(born, pid, n, refBorn, refPid);
+}
+
+// Выбирает окно для переключения ДО убийства (g_kt = false — переключать не нужно: настройка выключена или других окон нет)
+static void KillTargetPrepare(DWORD killPid, ULONGLONG killBorn) {
+    g_kt = false;
+    g_ktWnd = NULL;
+    g_ktPid = 0;
+    if (!g_killSw) return;
+    GameWins g;
+    ULONGLONG born[MAX_CLIENTS];
+    int m = CollectGames(g, born, killPid);
+    int k = KillPick(born, g.pid, m, killBorn, killPid, g_killMode);
+    if (k < 0) return;
+    g_kt = true;
+    g_ktWnd = g.wnd[k];
+    g_ktPid = g.pid[k];
+}
+
+static void KillTargetFocus() { ActivateGame(g_ktWnd, g_ktPid); }
+
+// После смерти окна Windows сама активирует «следующее» и может перебить наш выбор: проверяем, пока фокус не окажется на цели
+// два раза подряд. Число проверок (g_killChecks) и пауза между ними (g_killPauseMs) — настройки; при исправном переключении
+// хватает одной паузы, при перебивании фокус ставится заново. После последней проверки пауза не делается.
+static void KillTargetVerify() {
+    int n = g_killChecks < 1 ? 1 : (g_killChecks > KS_CHECKS_MAX ? KS_CHECKS_MAX : g_killChecks);
+    int p = g_killPauseMs < KS_PAUSE_MIN ? KS_PAUSE_MIN : (g_killPauseMs > KS_PAUSE_MAX ? KS_PAUSE_MAX : g_killPauseMs);
+    int good = 0;
+    for (int i = 0; i < n && good < 2; ++i) {
+        if (TargetPid(GetForegroundWindow()) == g_ktPid) ++good;
+        else { good = 0; FocusWin(g_ktWnd); }
+        if (good < 2 && i + 1 < n) Sleep((DWORD)p);
+    }
+    g_kt = false;
+}
+
+// ---------- «Убить все процессы игры» ----------
+// Завершает ВСЕ процессы elementclient.exe из списка процессов, в любом состоянии (зависшие, загружающиеся, без окна, «призраки»):
+// окна не нужны. Отказ в доступе -> SeDebugPrivilege (один раз) и повтор. Процессов может быть больше MAX_CLIENTS или появиться
+// новые, пока убиваем: список перечитывается, до 3 проходов. Смерть подтверждается одним ожиданием на все процессы (до 1 с).
+// Возвращает число убитых; *failed — сколько не удалось (не открылись, TerminateProcess отказал или процесс не умер за 1 с).
+static bool PidIn(const DWORD* a, int n, DWORD p) {
+    for (int i = 0; i < n; ++i) if (a[i] == p) return true;
+    return false;
+}
+
+static int KillAllGamePids(int* failed) {
+    DWORD dead[3 * MAX_CLIENTS], bad[3 * MAX_CLIENTS];
+    int dn = 0, bn = 0;
+    const DWORD acc = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    for (int pass = 0; pass < 3; ++pass) {
+        DWORD pid[MAX_CLIENTS];
+        int n = FindTargets(pid);
+        if (n <= 0) break;
+        HANDLE hs[MAX_CLIENTS];
+        DWORD hp[MAX_CLIENTS];
+        int hn = 0;
+        bool fresh = false;
+        for (int i = 0; i < n; ++i) {
+            if (PidIn(dead, dn, pid[i]) || PidIn(bad, bn, pid[i])) continue;   // уже обработан (мёртвый «зомби» в списке или не поддался)
+            fresh = true;
+            HANDLE h = OpenProcess(acc, FALSE, pid[i]);
+            if (!h && GetLastError() == ERROR_ACCESS_DENIED && !g_dbgTried) { EnableDebugPriv(); h = OpenProcess(acc, FALSE, pid[i]); }
+            if (h && !TerminateProcess(h, 1)) { CloseHandle(h); h = NULL; }
+            if (!h) { if (bn < 3 * MAX_CLIENTS) bad[bn++] = pid[i]; continue; }
+            hs[hn] = h;
+            hp[hn] = pid[i];
+            ++hn;
+        }
+        if (!fresh) break;
+        if (hn > 0) WaitForMultipleObjects((DWORD)hn, hs, TRUE, 1000);
+        for (int j = 0; j < hn; ++j) {
+            if (WaitForSingleObject(hs[j], 0) == WAIT_OBJECT_0) { if (dn < 3 * MAX_CLIENTS) dead[dn++] = hp[j]; }
+            else if (bn < 3 * MAX_CLIENTS) bad[bn++] = hp[j];
+            CloseHandle(hs[j]);
+        }
+    }
+    *failed = bn;
+    return dn;
+}
+
+static const wchar_t* NextKeyName(int k) {
+    return k == 1 ? L"Alt + Ё" : k == 2 ? L"Ctrl + Ё" : k == 3 ? L"Pause" : L"выключено";
+}
+
+// Регистрирует вариант k (0 — снять). false — клавиша занята другой программой.
+static bool SetNextKey(int k) {
+    if (g_nextOn) { UnregisterHotKey(g_hwnd, HK_NEXT); g_nextOn = false; }
+    if (k <= 0 || k >= NEXT_KEYS) return true;
+    UINT mod = (k == 1) ? MOD_ALT : (k == 2) ? MOD_CONTROL : 0;
+    UINT vk = (k == 3) ? VK_PAUSE : VK_OEM_3;              // VK_OEM_3 — клавиша «Ё / ~» под Esc
+    g_nextOn = RegisterHotKey(g_hwnd, HK_NEXT, mod | MOD_NOREPEAT, vk) != 0;
+    return g_nextOn;
+}
+
+static void AddNextMenu(HMENU m) {
+    HMENU sub = CreatePopupMenu();
+    if (!sub) return;
+    const int active = g_nextOn ? g_nextKey : 0;
+    for (int k = 0; k < NEXT_KEYS; ++k)
+        AppendMenuW(sub, MF_STRING | (k == active ? MF_CHECKED : 0), ID_NEXT + k, k ? NextKeyName(k) : L"Выключено");
+    wchar_t t[64];
+    t[0] = 0;
+    Cat(t, 64, L"Следующее окно: ");
+    Cat(t, 64, NextKeyName(active));
+    if (!AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)sub, t)) DestroyMenu(sub);
 }
 
 // ---------- меню в трее ----------
@@ -3888,14 +6397,27 @@ static int MenuMeasure(const wchar_t* s) {
     return (int)sz.cx;
 }
 
-static void AddBatchItem(HMENU m, int k, int maxW) {
+static void AddSingleItem(HMENU m, int i);
+
+// expand = true (подменю «Все пачки и аккаунты»): пачка из нескольких аккаунтов раскрывается — «Запустить всю пачку» и
+// каждый её аккаунт отдельным пунктом (с галочкой, если окно уже закрыто). Пачка из одного аккаунта остаётся обычным пунктом.
+static void AddBatchItem(HMENU m, int k, int maxW, bool expand = false) {
     int idx[MAX_ACC];
     int n = BatchMembers(k, idx);
     if (n == 0) return;
     wchar_t lab[LA_LBL], pre[64];
     BatchPrefix(k, pre, 64);                        // «Название: » или «Пачка k: », дальше логины, сколько влезет
     FitLogins(lab, LA_LBL, pre, idx, n, maxW, MenuMeasure);
-    AppendMenuW(m, MF_STRING, ID_BATCH + k, lab);
+    const UINT chk = (g_marksOn && BatchDone(k)) ? MF_CHECKED : 0;
+    HMENU pop = (expand && n > 1) ? CreatePopupMenu() : NULL;
+    if (pop) {
+        AppendMenuW(pop, MF_STRING | chk, ID_BATCH + k, L"Запустить всю пачку");
+        AppendMenuW(pop, MF_SEPARATOR, 0, NULL);
+        for (int j = 0; j < n; ++j) AddSingleItem(pop, idx[j]);
+        if (AppendMenuW(m, MF_POPUP | MF_STRING | chk, (UINT_PTR)pop, lab)) return;
+        DestroyMenu(pop);                           // не вышло: обычный пункт ниже
+    }
+    AppendMenuW(m, MF_STRING | chk, ID_BATCH + k, lab);
 }
 
 static void AddSingleItem(HMENU m, int i) {
@@ -3903,7 +6425,7 @@ static void AddSingleItem(HMENU m, int i) {
     lab[0] = 0;
     Cat(lab, LA_LBL, L"Запуск: ");
     EscAmp(lab, LA_LBL, g_acc[i].login);
-    AppendMenuW(m, MF_STRING, ID_ONE + i, lab);
+    AppendMenuW(m, MF_STRING | ((g_marksOn && AccDone(i)) ? MF_CHECKED : 0), ID_ONE + i, lab);
 }
 
 // Верхний уровень: нескрытые пачки, отдельные батники, «Запустить все пачки»; подменю «Все пачки и аккаунты» — всё
@@ -3922,7 +6444,10 @@ static void AddLaunchMenu(HMENU m) {
     }
     const int maxW = GetSystemMetrics(SM_CXSCREEN) * 40 / 100;     // подпись пачки не шире 40% экрана
     int bt = BatchTotal();
-    if (g_lqOn) {
+    if (g_sess == 2 && g_rsN == 0) { g_sess = 0; SessSave(); }   // остаток заменил другой запуск: пауза уже не нужна
+    if (g_sess) {
+        SessMenu(m);
+    } else if (g_lqOn) {
         wchar_t t[96];
         t[0] = 0;
         Cat(t, 96, L"Остановить запуск (осталось ");
@@ -3930,13 +6455,38 @@ static void AddLaunchMenu(HMENU m) {
         if (g_lqBlocked) Cat(t, 96, L"; ждёт: закройте готовые окна или освободите ОЗУ");
         Cat(t, 96, L")");
         AppendMenuW(m, MF_STRING, ID_STOP, t);
+    } else if (g_rsN > 0 && g_rs[0] >= 0 && g_rs[0] < g_accN) {
+        wchar_t t[LA_LBL];
+        t[0] = 0;
+        Cat(t, LA_LBL, L"Продолжить запуск (осталось ");
+        AddNum(t, LA_LBL, (unsigned)g_rsN);
+        Cat(t, LA_LBL, L", дальше ");
+        EscAmp(t, LA_LBL, g_acc[g_rs[0]].login);
+        Cat(t, LA_LBL, L")");
+        AppendMenuW(m, MF_STRING, ID_RESUME, t);
     }
-    for (int k = 0; k < bt; ++k) if (!g_bhide[k]) AddBatchItem(m, k, maxW);
+    for (int k = 0; k < bt; ++k) if (!g_bhide[k]) AddBatchItem(m, k, maxW, g_expandTop);
     for (int i = 0; i < g_accN; ++i) if (g_acc[i].single) AddSingleItem(m, i);
-    if (bt > 0) AppendMenuW(m, MF_STRING, ID_ALLB, L"Запустить все пачки");
+    if (bt > 0 && !g_sess) AppendMenuW(m, MF_STRING, ID_ALLB, L"Начать умный запуск всех пачек");
+    int allIdx[MAX_ACC];
+    int allN = (g_lqOn || g_sess) ? 0 : AllBatchIdx(allIdx);
+    if (allN > 1) {                                                // с какого аккаунта начать: дальше «все пачки» до конца списка
+        HMENU fs = CreatePopupMenu();
+        if (fs) {
+            for (int k = 0; k < allN; ++k) {
+                wchar_t lab[LA_LBL];
+                lab[0] = 0;
+                AddNum(lab, LA_LBL, (unsigned)(k + 1));
+                Cat(lab, LA_LBL, L". ");
+                EscAmp(lab, LA_LBL, g_acc[allIdx[k]].login);
+                AppendMenuW(fs, MF_STRING, ID_FROM + k, lab);
+            }
+            if (!AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)fs, L"Запустить начиная с...")) DestroyMenu(fs);
+        }
+    }
     HMENU sub = CreatePopupMenu();
     if (sub) {
-        for (int k = 0; k < bt; ++k) AddBatchItem(sub, k, maxW);
+        for (int k = 0; k < bt; ++k) AddBatchItem(sub, k, maxW, true);
         for (int i = 0; i < g_accN; ++i) if (g_acc[i].single) AddSingleItem(sub, i);
         AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)sub, L"Все пачки и аккаунты");   // подменю уничтожается вместе с меню
     }
@@ -3947,9 +6497,48 @@ static void AddLaunchMenu(HMENU m) {
     g_mdc = NULL;
 }
 
+// «Убить все процессы игры» (пункт трея, без подтверждения). Сначала останавливается очередь запуска (иначе она тут же откроет
+// новые окна; остаток запоминается, умный запуск встаёт на паузу), затем убиваются все elementclient.exe в любом состоянии.
+// Галочки «проработано» не ставятся (они только за F12); слежение за окнами сбрасывается, чтобы убитые не попали в историю
+// как «Пропало само»: пишется одно событие «Убиты все окна игры».
+static void KillAllGamesCmd() {
+    if (g_sess == 1 && g_lqOn) SessPause();
+    else if (g_lqOn) LaunchStop(true);
+    int failed = 0;
+    const int n = KillAllGamePids(&failed);
+    g_trkN = 0;
+    g_rcN = 0;
+    if (g_sess != 1) KillTimer(g_hwnd, TIMER_TRK);
+    InfoHide();                                       // плашка держит дескриптор убитого процесса
+    LogBuf l;
+    l.n = 0;
+    LbAdd(l, "kill all: killed=");
+    LbAddNum(l, (ULONG_PTR)n, false);
+    LbAdd(l, " failed=");
+    LbAddNum(l, (ULONG_PTR)failed, false);
+    LogOut(l);
+    if (n > 0) HistLog(HE_KILL, 2, 0, n, NULL, NULL);
+    wchar_t t[96];
+    t[0] = 0;
+    if (n == 0 && failed == 0) {
+        Cat(t, 96, L"Процессов игры не найдено");
+    } else {
+        Cat(t, 96, L"Убито процессов игры: ");
+        AddNum(t, 96, (unsigned)n);
+        if (failed) {
+            Cat(t, 96, L", не удалось: ");
+            AddNum(t, 96, (unsigned)failed);
+            Cat(t, 96, L" (см. pw_tool.log)");
+        }
+    }
+    ShowToast(t);
+    RearmHook();                                      // ожидание смерти могло задержать ответ хуку
+}
+
 static void ShowMenu(HWND h) {
     POINT pt;
     GetCursorPos(&pt);
+    ResetCheck();                                 // сброс отметок мог наступить, пока программа спала
     HMENU m = CreatePopupMenu();
     if (!m) return;
     int gs = DetectGfx();                         // текущая графика: просто информация, пункт не нажимается
@@ -3962,8 +6551,12 @@ static void ShowMenu(HWND h) {
     AppendMenuW(m, MF_STRING | (g_affOn  ? MF_CHECKED : 0), ID_AFFINITY, L"Раскидывание по ядрам");
     AppendMenuW(m, MF_STRING | (g_killOn ? MF_CHECKED : 0), ID_KILL,     L"Убийство по F12");
     AppendMenuW(m, MF_STRING | (g_gfxOn  ? MF_CHECKED : 0), ID_GFX,      L"Переключение графики по F11");
+    AddNextMenu(m);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_HIST,     L"История запусков...");
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Настройки...");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ID_KILLALL,  L"Убить все процессы игры");
     AppendMenuW(m, MF_STRING, ID_EXIT,     L"Закрыть программу");
 
     SetForegroundWindow(h);   // без этого меню не закрывается кликом мимо
@@ -3984,14 +6577,31 @@ static void ShowMenu(HWND h) {
     } else if (cmd == ID_GFX) {
         SetGfxOn(!g_gfxOn);
         SaveIni();
+    } else if (cmd >= ID_NEXT && cmd < ID_NEXT + NEXT_KEYS) {
+        g_nextKey = cmd - ID_NEXT;
+        if (!SetNextKey(g_nextKey))
+            ShowMsg(NULL, L"Эту клавишу уже занимает другая программа. Выберите другую.", MB_ICONERROR);
+        SaveIni();
     } else if (cmd == ID_STOP) {
         LaunchStop(true);
+    } else if (cmd == ID_SPAUSE) {
+        SessPause();
+    } else if (cmd == ID_SCANCEL) {
+        SessCancel(true);
+    } else if (cmd == ID_RESUME) {
+        if (g_sess == 2) SessResume(); else LaunchResume();
+    } else if (cmd >= ID_FROM && cmd < ID_FROM + MAX_ACC) {
+        LaunchFrom(cmd - ID_FROM);
     } else if (cmd == ID_ALLB) {
-        LaunchAll();
+        SessStart();
     } else if (cmd >= ID_BATCH && cmd < ID_BATCH + MAX_ACC) {
         LaunchBatch(cmd - ID_BATCH);
     } else if (cmd >= ID_ONE && cmd < ID_ONE + MAX_ACC) {
         LaunchOne(cmd - ID_ONE);
+    } else if (cmd == ID_KILLALL) {
+        KillAllGamesCmd();
+    } else if (cmd == ID_HIST) {
+        OpenHistory(h);
     } else if (cmd == ID_SETTINGS) {
         OpenSettings(h);
     } else if (cmd == ID_EXIT) {
@@ -4019,6 +6629,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_HOTKEY:
         if (w == HK_GFX && g_gfxOn) ToggleGraphics();
+        else if (w == HK_NEXT && g_nextOn) SwitchNextWindow();
         else if (w == HK_KILL && g_killOn) { LogMsg("F12 via hotkey fallback (hook was inactive)"); KillWindow(GetForegroundWindow()); }
         Trim();
         return 0;
@@ -4027,6 +6638,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_affOn) UpdateAffinity();
         } else if (w == TIMER_LAUNCH) {
             LaunchStep();
+        } else if (w == TIMER_TRK) {
+            TrkTick();
         } else if (w == TIMER_SND) {
             if (g_sndState == 1) SndFinish();           // «закончил» не пришло — закрываем сами
             else SndUnload();                           // через 3 с после звука выгружаем winmm
@@ -4036,6 +6649,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 SetTimer(h, TIMER_TRIM, TRIM_EVERY_MS, NULL);
             }
             RearmHook();
+            ResetCheck();
+            HistTick();                                 // очистка истории по размеру/сроку: только если пора (иначе ничего не читает)
             if (++g_beat >= BEAT_EVERY) { g_beat = 0; LogMsg("alive"); }
         }
         Trim();
@@ -4123,6 +6738,9 @@ static void Run() {
     g_hInst = GetModuleHandleW(NULL);
     LoadIni();
     LoadLaunch();
+    LoadInfoIni();
+    LoadMarksIni();
+    LoadHistIni();
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) g_hungFromGhost = reinterpret_cast<HungFromGhostFn>(Proc(u32, "HungWindowFromGhostWindow"));
     {
@@ -4183,6 +6801,11 @@ static void Run() {
                           L"Переключение графики выключено.", MB_ICONERROR);
     }
     if (wantAff) SetAffinityOn(true);
+    if (!SetNextKey(g_nextKey))                         // занята: выбор в ini не меняем, сообщаем без блокирующего окна
+        ShowToast(L"Клавиша «Следующее окно» занята: выберите другую в трее");
+    InfoApply();                                        // плашка окна (если включена в настройках)
+    SessLoad();                                         // пауза умного запуска, оставшаяся с прошлого раза
+    ResetCheck();                                       // сброс отметок, пропущенный, пока программа не работала
     SetTimer(g_hwnd, TIMER_TRIM, TRIM_FIRST_MS, NULL);   // отложенная обрезка памяти, см. выше
     Trim();
 
@@ -4199,6 +6822,8 @@ static void Run() {
 
     SetKillOn(false);
     SetGfxOn(false);
+    SetNextKey(0);
+    InfoShutdown();
     if (g_affOn) ReleaseAffinity();   // при выходе клиенты снова свободны
     ExitProcess(0);
 }

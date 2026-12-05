@@ -1,7 +1,9 @@
-# Намеренные поломки логики: каждая должна давать падение тестов
-import subprocess,sys
-src=open('../main.cpp',encoding='utf-8').read()
-muts=[
+# Единый набор намеренных поломок (мутаций): каждая должна ронять свой тест. Запуск: python3 mutate.py <набор> [main.cpp] [макс. число]
+# Наборы: launch (логика запуска + отметки), info, hist, queue, next (переключение после F12), settings. Нужен run.sh рядом; файлы проекта лежат без папок.
+import subprocess, sys
+SUITES = {}
+SUITES['launch'] = [
+
 ('c / PerB() == k && n < MAX_ACC', 'c / PerB() != k && n < MAX_ACC'),
 ('return (AccInBatches() + PerB() - 1) / PerB();', 'return AccInBatches() / PerB();'),
 ('if (idx < 0 || idx >= g_accN || !InBatch(g_acc[idx])) return -1;', 'if (idx < 0 || idx >= g_accN) return -1;'),
@@ -152,20 +154,280 @@ muts=[
 ('if (running > 0 && availMb < (unsigned)clientMb + LOW_MARGIN_MB) return GATE_RAM;', 'if (running > 0 && availMb <= (unsigned)clientMb + LOW_MARGIN_MB) return GATE_RAM;'),
 ('if (running > 0 && availMb < (unsigned)clientMb + LOW_MARGIN_MB) return GATE_RAM;', 'if (running > 0 && availMb < (unsigned)clientMb) return GATE_RAM;'),
 ('if (running > 0 && availMb < (unsigned)clientMb + LOW_MARGIN_MB) return GATE_RAM;', 'return GATE_OK;'),
+
+('return nowMin >= resetMin ? daySerial : daySerial - 1;','return nowMin > resetMin ? daySerial : daySerial - 1;'),
+('return nowMin >= resetMin ? daySerial : daySerial - 1;','return daySerial;'),
+('return last < ResetSched(daySerial, nowMin, resetMin);','return last <= ResetSched(daySerial, nowMin, resetMin);'),
+('return last < ResetSched(daySerial, nowMin, resetMin);','return last != ResetSched(daySerial, nowMin, resetMin);'),
+('if (nm != 2 || s[i] || h > 23 || mn > 59) return -1;','if (nm != 2 || h > 23 || mn > 59) return -1;'),
+('if (nm != 2 || s[i] || h > 23 || mn > 59) return -1;','if (nm != 2 || s[i] || h > 24 || mn > 59) return -1;'),
+('if (nm != 2 || s[i] || h > 23 || mn > 59) return -1;','if (nm != 2 || s[i] || h > 23 || mn > 60) return -1;'),
+('return h * 60 + mn;','return h * 60 + mn + 1;'),
+('if (n == 0) return false;\n    for (int j = 0; j < n; ++j) if (!AccDone(m[j])) return false;','if (n == 0) return true;\n    for (int j = 0; j < n; ++j) if (!AccDone(m[j])) return false;'),
+('for (int j = 0; j < n; ++j) if (!AccDone(m[j])) return false;\n    return true;','for (int j = 0; j < n; ++j) if (AccDone(m[j])) return true;\n    return false;'),
+('if (!file[0] || DoneFind(file) >= 0) return false;','if (!file[0]) return false;'),
+('if (g_doneN >= MAX_ACC) DonePrune();','(void)0;'),
+('if (have) { if (k != i)','if (!have) { if (k != i)'),
+('if (sec < MIN_SAMPLE_S || sec > MAX_SAMPLE_S) return false;','if (sec > MAX_SAMPLE_S) return false;'),
+('if (sec < MIN_SAMPLE_S || sec > MAX_SAMPLE_S) return false;','if (sec < MIN_SAMPLE_S) return false;'),
+('if (h->n < HIST_N) ++h->n;','++h->n;'),
+('o->few = n < HIST_MIN_N;','o->few = n <= HIST_MIN_N;'),
+('unsigned a = (n > 0 && avg > 0) ? avg : DEF_WIN_S;','unsigned a = avg;'),
+('unsigned w = a > elapsed ? a - elapsed : 0;','unsigned w = a;'),
+('o->batch = remBatch > 0 ? w + (unsigned)(remBatch - 1) * a : 0;','o->batch = remBatch > 0 ? w + (unsigned)remBatch * a : 0;'),
+('o->sess = w + (unsigned)(remSess - 1) * a;','o->sess = w + (unsigned)remSess * a;'),
+('if (remBatch > remSess) remBatch = remSess;','(void)0;'),
+('int era = (y >= 0 ? y : y - 399) / 400;','int era = y / 400;'),
+('y -= (m <= 2) ? 1 : 0;','y -= (m < 2) ? 1 : 0;'),
+('Pad2(out, cap, (unsigned)(minutes / 60)); Cat(out, cap, L":");','Pad2(out, cap, (unsigned)(minutes / 60)); Cat(out, cap, L".");'),
 ]
-bad=0
-for i,(a,b) in enumerate(muts):
-    if src.count(a)<1: print("MUT %d: pattern not found: %s"%(i,a[:50])); bad+=1; continue
-    m=src.replace(a,b,1)
-    open('mut_main.cpp','w',encoding='utf-8').write(m)
+SUITES['info'] = [
+
+("if (i > 0 && s[i - 1] != L' ' && s[i - 1] != L'\\t' && s[i - 1] != L'\"') continue;","if (0) continue;"),
+("if (i > 0 && s[i - 1] != L' ' && s[i - 1] != L'\\t' && s[i - 1] != L'\"') continue;","if (i > 0 && s[i - 1] != L' ' && s[i - 1] != L'\"') continue;"),
+("LowerW(s[i + j]) == LowerW(key[j])","s[i + j] == key[j]"),
+("bool q = s[p] == L'\"';","bool q = false;"),
+("(q ? s[p] != L'\"' : (s[p] > L' ' && s[p] != L'\"')) && k < cap - 1","(q ? s[p] != L'\"' : (s[p] > L' ')) && k < cap - 1"),
+("(q ? s[p] != L'\"' : (s[p] > L' ' && s[p] != L'\"')) && k < cap - 1","(q ? s[p] != L'\"' : (s[p] > L' ' && s[p] != L'\"')) && k < cap"),
+("if (wallD < 5000000ULL) return -1;","if (wallD < 50000ULL) return -1;"),
+("if (p > 9999ULL) p = 9999ULL;","if (0) p = 9999ULL;"),
+("unsigned long long p = 100ULL * cpuD / wallD;","unsigned long long p = 10ULL * cpuD / wallD;"),
+("if (v < 10) Cat(out, cap, L\"0\");","if (0) Cat(out, cap, L\"0\");"),
+("Pad2(out, cap, (unsigned)((sec / 60ULL) % 60ULL));","Pad2(out, cap, (unsigned)(sec / 60ULL));"),
+("Pad2(out, cap, (unsigned)(sec % 60ULL));","Pad2(out, cap, (unsigned)(sec % 59ULL));"),
+("UtoW(num, h > 99999ULL ? 99999u : (unsigned)h);","UtoW(num, (unsigned)h);"),
+("Pad2(out, cap, h % 100); Cat(out, cap, L\":\");","Pad2(out, cap, h % 24); Cat(out, cap, L\":\");"),
+("Cat(out, cap, L\",\");\n    unsigned f = v % p;","Cat(out, cap, L\".\");\n    unsigned f = v % p;"),
+("wchar_t ch[2] = { (wchar_t)(L'0' + (f / q) % 10), 0 };","wchar_t ch[2] = { (wchar_t)(L'0' + (f / q) % 9), 0 };"),
+("return (v < 0 || v > INFO_ALL) ? (unsigned)INFO_DEF : (unsigned)v;","return (v < 0 || v > INFO_ALL + 1) ? (unsigned)INFO_DEF : (unsigned)v;"),
+("return (v < 0 || v > INFO_ALL) ? (unsigned)INFO_DEF : (unsigned)v;","return (v > INFO_ALL) ? (unsigned)INFO_DEF : (unsigned)v;"),
+("#define INFO_DEF     (INFO_LOGIN | INFO_ROLE | INFO_START | INFO_UPTIME)","#define INFO_DEF     (INFO_LOGIN | INFO_ROLE | INFO_START | INFO_UPTIME | INFO_PWD)"),
+("#define INFO_DYN     (INFO_UPTIME | INFO_MEMP | INFO_MEMW | INFO_CPU)","#define INFO_DYN     (INFO_MEMP | INFO_MEMW | INFO_CPU)"),
+("#define INFO_DYN     (INFO_UPTIME | INFO_MEMP | INFO_MEMW | INFO_CPU)","#define INFO_DYN     (INFO_UPTIME | INFO_MEMP | INFO_CPU)"),
+("#define INFO_CMD     (INFO_LOGIN | INFO_ROLE | INFO_PWD)","#define INFO_CMD     (INFO_LOGIN | INFO_ROLE)"),
+("if (r->n < COST_N) ++r->n;","++r->n;"),
+("r->pos = (r->pos + 1) % COST_N;","r->pos = (r->pos + 1) % (COST_N - 1);"),
+("unsigned long long s = 0;\n    for (int i = 0; i < r->n; ++i) s += r->us[i];","unsigned s = 0;\n    for (int i = 0; i < r->n; ++i) s += r->us[i];"),
+("if (r->n <= 0) return 0;\n    unsigned long long s","if (r->n < 0) return 0;\n    unsigned long long s"),
+("r->n = 0; r->pos = 0; r->mask = mask;","r->pos = 0; r->mask = mask;"),
+("r->n = 0; r->pos = 0; r->mask = mask;","r->n = 0; r->pos = 0;"),
+("if (!InfoDyn(m)) return 0;\n    unsigned u = 80;","unsigned u = 80;"),
+("if (m & INFO_UPTIME) u += 20;","if (m & INFO_UPTIME) u += 10;"),
+("if (m & (INFO_MEMP | INFO_MEMW)) u += 40;","if (m & INFO_MEMP) u += 40;"),
+("if (m & INFO_CPU) u += 30;","if (m & INFO_CPU) u += 20;"),
+("} else if (ring->n > 0 && ring->mask == mask) {","} else if (ring->n > 0) {"),
+("} else if (ring->n > 0 && ring->mask == mask) {","} else if (ring->mask == mask) {"),
+("FmtFixed(num, 16, us / 10, 3); Cat(out, cap, num);","FmtFixed(num, 16, us / 100, 3); Cat(out, cap, num);"),
+("if (!InfoDyn(mask)) {\n        Cat(out, cap, L\"ЦП: таймера нет","if (0) {\n        Cat(out, cap, L\"ЦП: таймера нет"),
+("    if (memOk) {\n        Cat(out, cap, L\"ОЗУ при показе: +\");","    if (!memOk) {\n        Cat(out, cap, L\"ОЗУ при показе: +\");"),
+("    if (!on) {\n        Cat(out, cap, L\"Выключено","    if (0) {\n        Cat(out, cap, L\"Выключено"),
+("#define INFO_EST_KB  300","#define INFO_EST_KB  30"),
+("UtoW(num, (unsigned)ring->n); Cat(out, cap, num);","UtoW(num, (unsigned)COST_N); Cat(out, cap, num);"),
+]
+SUITES['hist'] = [
+
+("for (; *s; ++s) { h ^= (unsigned)LowerW(*s) & 0xFFFFu; h *= 16777619u; }","for (; *s; ++s) { h ^= (unsigned)(*s) & 0xFFFFu; h *= 16777619u; }"),
+("return h ? h : 1u;","return h;"),
+("b[0] = (unsigned char)v; b[1] = (unsigned char)(v >> 8); b[2] = (unsigned char)(v >> 16); b[3] = (unsigned char)(v >> 24); }","b[0] = (unsigned char)v; b[1] = (unsigned char)(v >> 8); b[2] = (unsigned char)(v >> 16); b[3] = (unsigned char)(v >> 16); }"),
+("b[4] = e.type; b[5] = e.sub; b[6] = e.batch; b[7] = e.cnt;","b[4] = e.type; b[5] = e.sub; b[6] = e.cnt; b[7] = e.batch;"),
+("HistPutU32(b + 8, e.fh);","HistPutU32(b + 8, e.t);"),
+("b[12] = HREC_MARK; b[13] = 0;","b[12] = 0; b[13] = 0;"),
+("wchar_t c = end ? (wchar_t)0 : e.login[i];","wchar_t c = e.login[i];"),
+("b[17 + 2 * i] = (unsigned char)(((unsigned)c >> 8) & 0xFFu);","b[17 + 2 * i] = 0;"),
+("b[16 + 2 * (HL_LOGIN - 1)] = 0; b[17 + 2 * (HL_LOGIN - 1)] = 0;","(void)0;"),
+("if (b[12] != HREC_MARK || b[4] < 1 || b[4] > HE_MAX) return false;","if (b[4] < 1 || b[4] > HE_MAX) return false;"),
+("if (b[12] != HREC_MARK || b[4] < 1 || b[4] > HE_MAX) return false;","if (b[12] != HREC_MARK || b[4] > HE_MAX) return false;"),
+("if (b[12] != HREC_MARK || b[4] < 1 || b[4] > HE_MAX) return false;","if (b[12] != HREC_MARK || b[4] < 1 || b[4] >= HE_MAX) return false;"),
+("e->login[HL_LOGIN - 1] = 0;\n    return true;","return true;"),
+("e->cnt = b[7];","e->cnt = b[6];"),
+("return b[12] == HREC_MARK ? HistGetU32(b) : 0u; }","return HistGetU32(b); }"),
+("z += 719468;\n    int era = (z >= 0 ? z : z - 146096) / 146097;","z += 719468;\n    int era = z / 146097;"),
+("*y = (int)yoe + era * 400 + (mm <= 2 ? 1 : 0);","*y = (int)yoe + era * 400;"),
+("if (day < 0) return 0;\n    return (unsigned)day * 86400u","return (unsigned)day * 86400u"),
+("(unsigned)h * 3600u + (unsigned)mi * 60u + (unsigned)s;","(unsigned)h * 3600u + (unsigned)mi * 60u;"),
+("if (date) { Pad2(out, cap, (unsigned)d);","if (0) { Pad2(out, cap, (unsigned)d);"),
+("if (secs) { Cat(out, cap, L\":\");","if (0) { Cat(out, cap, L\":\");"),
+("case HE_KILL:   return sub == 1 ? L\"F12: другой процесс\" : sub == 2 ? L\"Убиты все окна игры\" : L\"Убито по F12\";","case HE_KILL:   return L\"Убито по F12\";"),
+("sub == 2 ? L\"Убиты все окна игры\" : L\"Убито по F12\"","L\"Убито по F12\""),
+("} else if (e.type == HE_KILL && e.sub == 2) {","} else if (e.type == HE_KILL) {"),
+("} else if (e.type == HE_KILL && e.sub == 2) {","} else if (0) {"),
+("case HE_GONE:   return sub == 1 ? L\"Окно не появилось\" : L\"Пропало само\";","case HE_GONE:   return L\"Пропало само\";"),
+("sub == 2 ? L\"Умный запуск\" : sub == 3","sub == 3 ? L\"Умный запуск\" : sub == 2"),
+("if (e.batch) { Cat(out, cap, L\", пачка \");","if (0) { Cat(out, cap, L\", пачка \");"),
+("} else if (e.batch) {\n        Cat(out, cap, L\"пачка \");","} else if (0) {\n        Cat(out, cap, L\"пачка \");"),
+("Cat(out, cap, L\"осталось: \");","Cat(out, cap, L\"окон: \");"),
+("(type == HE_QUEUE || type == HE_END) ? 2u","(type == HE_QUEUE) ? 2u"),
+("type == HE_CANCEL ? 4u","type == HE_CANCEL ? 8u"),
+("return (mask & bit) != 0;","return (mask & bit) == 0;"),
+("if (period == 1) return nowT / 86400u * 86400u;","if (period == 1) return nowT;"),
+("if (period == 2) return nowT > 7u * 86400u ? nowT - 7u * 86400u : 0u;","if (period == 2) return nowT > 7u * 86400u ? nowT - 6u * 86400u : 0u;"),
+("int s = ResetSched(day, nm, resetMin);","int s = day;"),
+("return s <= 0 ? 0u : (unsigned)s * 86400u + (unsigned)resetMin * 60u;","return s <= 0 ? 0u : (unsigned)s * 86400u;"),
+("if (!fh) return -1;\n    for (int i = n - 1; i >= 0; --i) {","if (!fh) return -1;\n    for (int i = 0; i < n; ++i) {"),
+("if (ev[i].fh != fh || ev[i].t < sinceT) continue;","if (ev[i].fh != fh) continue;"),
+("if (ty == HE_WIN || ty == HE_KILL || ty == HE_GONE || ty == HE_MARK) return i;","if (ty == HE_WIN || ty == HE_KILL || ty == HE_GONE) return i;"),
+("if (ty == HE_WIN || ty == HE_KILL || ty == HE_GONE || ty == HE_MARK) return i;","if (ty != HE_END) return i;"),
+("e->t / 86400u != nowT / 86400u, false);","false, false);"),
+("if (!e) { Cat(out, cap, L\"не запускался\"); return; }","if (!e) { Cat(out, cap, L\"запущено\"); return; }"),
+(": e->type == HE_KILL ? L\"убито по F12\"",": e->type == HE_KILL ? L\"запущено\""),
+("(unsigned long long)kb * 1024ULL * 3ULL / 4ULL / HREC;","(unsigned long long)kb * 1024ULL / HREC;"),
+("return r < 16ULL ? 16u : (unsigned)r;","return (unsigned)r;"),
+("return bytes > (unsigned long long)kb * 1024ULL; }","return bytes >= (unsigned long long)kb * 1024ULL; }"),
+("return nowT > span ? (unsigned)(nowT - span) : 0u;","return (unsigned)(nowT - span);"),
+("unsigned long long span = (unsigned long long)(days < 1 ? 1 : days) * 86400ULL;","unsigned long long span = (unsigned long long)(days < 1 ? 1 : days) * 3600ULL;"),
+("if (slack < 1) slack = 1;","if (slack < 0) slack = 1;"),
+("int slack = days / 8;","int slack = days / 4;"),
+("return cut > 0 && oldestT < cut;","return oldestT < cut;"),
+("return cut > 0 && oldestT < cut;","return cut > 0 && oldestT <= cut;"),
+("unsigned s = firstFresh > n ? n : firstFresh;","unsigned s = firstFresh;"),
+("if (n > target && n - target > s) s = n - target;","if (n > target) s = n - target;"),
+("if (n > target && n - target > s) s = n - target;","if (n >= target && n - target > s) s = n - target;"),
+("if (n > target && n - target > s) s = n - target;","(void)target;"),
+("for (int j = i; j < g_doneN - 1; ++j) CopyStr(g_done[j], g_done[j + 1], LA_FILE_LEN);\n    --g_doneN;\n    return true;","--g_doneN;\n    return true;"),
+("int i = DoneFind(file);\n    if (i < 0) return false;","int i = DoneFind(file);\n    if (i < 0) return true;"),
+("if (!login[0]) return -1;\n    for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].login, login) == 0) return i;","for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].login, login) == 0) return i;"),
+("if (CmpNoCase(g_acc[i].login, login) == 0) return i;\n    return -1;","if (CmpNoCase(g_acc[i].login, login) != 0) return i;\n    return -1;"),
+]
+SUITES['queue'] = [
+
+("if ((int)(now - g_lqNextAt) < 0) return;","if (0) return;"),
+("if ((int)(now - g_lqNextAt) < 0) return;","if ((int)(now - g_lqNextAt) <= 0) return;"),
+("if (g_lqPos > 0 && (DWORD)(now - g_lqLast) < 3000) ++running;","(void)0;"),
+("(DWORD)(now - g_lqLast) < 3000","(DWORD)(now - g_lqLast) < 300"),
+("int gate = LaunchGate(g_lqLimit, running, g_perBatch, avail, g_clientMb);","int gate = LaunchGate(false, running, g_perBatch, avail, g_clientMb);"),
+("int gate = LaunchGate(g_lqLimit, running, g_perBatch, avail, g_clientMb);","int gate = LaunchGate(g_lqLimit, running, g_perBatch + 1, avail, g_clientMb);"),
+("int gate = LaunchGate(g_lqLimit, running, g_perBatch, avail, g_clientMb);","int gate = LaunchGate(g_lqLimit, running, g_perBatch, 0xFFFFFFFFu, g_clientMb);"),
+("int gate = LaunchGate(g_lqLimit, running, g_perBatch, avail, g_clientMb);","int gate = LaunchGate(g_lqLimit, running, g_perBatch, avail, 1);"),
+("if (!g_lqBlocked) {\n            g_lqBlocked = true;","if (1) {\n            g_lqBlocked = true;"),
+("g_lqBlocked = false;\n    int i = g_lq[g_lqPos++];","int i = g_lq[g_lqPos++];"),
+("g_lqNextAt = now + (DWORD)g_delay * 1000u;","g_lqNextAt = now;"),
+("g_lqNextAt = now + (DWORD)g_delay * 1000u;","g_lqNextAt = now + (DWORD)g_delay * 100u;"),
+("if (g_lqPos >= g_lqN) { KillTimer(g_hwnd, TIMER_LAUNCH); g_lqOn = false; g_lqBlocked = false; }","(void)0;"),
+("g_lqLimit = limitOpen;","g_lqLimit = false;"),
+("    g_lqLimit = false;\n    g_lqBlocked = false;\n    g_lqN = g_lqPos = 0;","    g_lqN = g_lqPos = 0;"),
+("    KillTimer(g_hwnd, TIMER_LAUNCH);\n    g_lqOn = false;\n    g_lqLimit","    g_lqOn = false;\n    g_lqLimit"),
+("if (g_lqOn) { ShowToast(L\"Запуск уже идёт","if (0) { ShowToast(L\"Запуск уже идёт"),
+("    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);\n    LaunchStep();","    LaunchStep();"),
+("    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);\n    LaunchStep();","    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);"),
+("LaunchStart(idx, BatchMembers(k, idx), false, 1, k + 1);","LaunchStart(idx, BatchMembers(k, idx), true, 1, k + 1);"),
+("LaunchStart(idx, AllBatchIdx(idx), true, 2);","LaunchStart(idx, AllBatchIdx(idx), false, 2);"),
+("if (i >= 0 && i < g_accN) LaunchStart(&i, 1, false);","LaunchStart(&i, 1, false);"),
+("if (!LaunchBat(i)) ShowToast(L\"Не удалось запустить батник (см. pw_tool.log)\");","if (!LaunchBat(i)) { LaunchStop(false); return; }"),
+("if (n > MAX_ACC) n = MAX_ACC;\n",""),
+("bool gfxBad = g_minGfx && !SetMinGraphics();","bool gfxBad = false;"),
+("bool gfxBad = g_minGfx && !SetMinGraphics();","bool gfxBad = !SetMinGraphics();"),
+("bool gfxBad = g_minGfx && !SetMinGraphics();","bool gfxBad = g_minGfx && SetMinGraphics();"),
+("if (gfxBad) Cat(t, 96, L\"; графику поставить не удалось\");","(void)gfxBad;"),
+("    g_rsN = 0;\n    if (was && say && g_lqPos < g_lqN) {","    g_rsN = 0;\n    if (was && g_lqPos < g_lqN) {"),
+("    g_rsN = 0;\n    if (was && say && g_lqPos < g_lqN) {","    g_rsN = 0;\n    if (say && g_lqPos < g_lqN) {"),
+("    g_rsN = 0;\n    if (was && say && g_lqPos < g_lqN) {","    if (was && say && g_lqPos < g_lqN) {"),
+("for (int k = g_lqPos; k < g_lqN; ++k) g_rs[k - g_lqPos] = g_lq[k];","for (int k = g_lqPos + 1; k < g_lqN; ++k) g_rs[k - g_lqPos - 1] = g_lq[k];"),
+("for (int k = g_lqPos; k < g_lqN; ++k) g_rs[k - g_lqPos] = g_lq[k];","for (int k = 0; k < g_lqN; ++k) g_rs[k] = g_lq[k];"),
+("g_rsN = g_lqN - g_lqPos;","g_rsN = g_lqN;"),
+("g_rsLimit = g_lqLimit;","g_rsLimit = false;"),
+("g_rsN = 0;                                              // новая очередь","(void)0;                                              // новая очередь"),
+("if (n <= 0 || n > MAX_ACC) return;\n    for (int i = 0; i < n; ++i) idx[i] = g_rs[i];","if (n > MAX_ACC) return;\n    for (int i = 0; i < n; ++i) idx[i] = g_rs[i];"),
+("LaunchStart(idx, n, g_rsLimit, 4);","LaunchStart(idx, n, false, 4);"),
+("if (pos < 0 || pos >= n) return;\n    LaunchStart(idx + pos, n - pos, true, 3);","if (pos >= n) return;\n    LaunchStart(idx + pos, n - pos, true, 3);"),
+("if (pos < 0 || pos >= n) return;\n    LaunchStart(idx + pos, n - pos, true, 3);","if (pos < 0 || pos > n) return;\n    LaunchStart(idx + pos, n - pos, true, 3);"),
+("LaunchStart(idx + pos, n - pos, true, 3);","LaunchStart(idx + pos, n - pos, false, 3);"),
+("LaunchStart(idx + pos, n - pos, true, 3);","LaunchStart(idx + pos + 1, n - pos - 1, true, 3);"),
+("LaunchStart(idx + pos, n - pos, true, 3);","LaunchStart(idx, n, true, 3);"),
+("if (was && g_lqPos < g_lqN) HistLog(HE_CANCEL, g_hcSub ? g_hcSub : (say ? 1 : 4), 0, g_lqN - g_lqPos, NULL, NULL);","(void)0;"),
+("g_hcSub ? g_hcSub : (say ? 1 : 4)","g_hcSub ? g_hcSub : (say ? 4 : 1)"),
+("g_hcSub ? g_hcSub : (say ? 1 : 4)","(say ? 1 : 4)"),
+("0, g_lqN - g_lqPos, NULL, NULL);","0, g_lqN, NULL, NULL);"),
+("    g_hcSub = 0;\n    g_rsN = 0;","    g_rsN = 0;"),
+("if (was && g_lqPos < g_lqN) HistLog(","if (g_lqPos < g_lqN) HistLog("),
+("if (kind) HistLog(HE_QUEUE, kind, kbatch, n,","if (0) HistLog(HE_QUEUE, kind, kbatch, n,"),
+("HistLog(HE_QUEUE, kind, kbatch, n,","HistLog(HE_QUEUE, kind, kbatch, n + 1,"),
+("HistLog(HE_QUEUE, kind, kbatch, n,","HistLog(HE_QUEUE, kind, 0, n,"),
+("LaunchStart(idx, BatchMembers(k, idx), false, 1, k + 1);","LaunchStart(idx, BatchMembers(k, idx), false, 1, k);"),
+("LaunchStart(idx, AllBatchIdx(idx), true, 2);","LaunchStart(idx, AllBatchIdx(idx), true, 1);"),
+("LaunchStart(idx, n, g_rsLimit, 4);","LaunchStart(idx, n, g_rsLimit, 2);"),
+("LaunchStart(idx + pos, n - pos, true, 3);","LaunchStart(idx + pos, n - pos, true, 2);"),
+("g_acc[g_lq[0]].login : L\"\", NULL);","g_acc[g_lq[n - 1]].login : L\"\", NULL);"),
+]
+SUITES['next'] = [
+
+('if (mode == 1) return FirstIdx(born, pid, n);', 'if (mode == 2) return FirstIdx(born, pid, n);'),
+('if (mode == 1) return FirstIdx(born, pid, n);', 'if (0) return FirstIdx(born, pid, n);'),
+('if (mode == 2) {\n        int last = 0;', 'if (mode == 1) {\n        int last = 0;'),
+('if (BornBefore(born[last], pid[last], born[i], pid[i])) last = i;', 'if (BornBefore(born[i], pid[i], born[last], pid[last])) last = i;'),
+('for (int i = 1; i < n; ++i) if (BornBefore(born[last]', 'for (int i = 1; i < n - 1; ++i) if (BornBefore(born[last]'),
+('return NextAfter(born, pid, n, refBorn, refPid);', 'return FirstIdx(born, pid, n);'),
+('if (n <= 0) return -1;\n    if (mode == 1)', 'if (n < 0) return -1;\n    if (mode == 1)'),
+('if (!g_killSw) return;\n    GameWins g;', '(void)0;\n    GameWins g;'),
+('int m = CollectGames(g, born, killPid);\n    int k = KillPick', 'int m = CollectGames(g, born, 0);\n    int k = KillPick'),
+('int k = KillPick(born, g.pid, m, killBorn, killPid, g_killMode);', 'int k = KillPick(born, g.pid, m, killBorn, killPid, 0);'),
+('int k = KillPick(born, g.pid, m, killBorn, killPid, g_killMode);', 'int k = KillPick(born, g.pid, m, killPid, killBorn, g_killMode);'),
+('g_ktPid = g.pid[k];', 'g_ktPid = 0;'),
+('g_ktWnd = g.wnd[k];', 'g_ktWnd = NULL;'),
+('    g_kt = true;\n    g_ktWnd', '    g_kt = false;\n    g_ktWnd'),
+('static void KillTargetFocus() { ActivateGame(g_ktWnd, g_ktPid); }', 'static void KillTargetFocus() { }'),
+('else { good = 0; FocusWin(g_ktWnd); }', 'else { good = 0; }'),
+('else { good = 0; FocusWin(g_ktWnd); }', 'else { FocusWin(g_ktWnd); }'),
+('int n = g_killChecks < 1 ? 1 :', 'int n = g_killChecks < 0 ? 1 :'),
+('(g_killChecks > KS_CHECKS_MAX ? KS_CHECKS_MAX : g_killChecks)', 'g_killChecks'),
+('g_killPauseMs < KS_PAUSE_MIN ? KS_PAUSE_MIN :', 'g_killPauseMs < 0 ? KS_PAUSE_MIN :'),
+('(g_killPauseMs > KS_PAUSE_MAX ? KS_PAUSE_MAX : g_killPauseMs)', 'g_killPauseMs'),
+('if (good < 2 && i + 1 < n) Sleep((DWORD)p);', 'if (good < 2) Sleep((DWORD)p);'),
+('if (good < 2 && i + 1 < n) Sleep((DWORD)p);', '(void)0;'),
+('Sleep((DWORD)p);', 'Sleep(25);'),
+('i < n && good < 2; ++i', 'i < n && good < 1; ++i'),
+('i < n && good < 2; ++i', 'i < 1 && good < 2; ++i'),
+('i < n && good < 2; ++i', 'i < 6 && good < 2; ++i'),
+('if (TargetPid(GetForegroundWindow()) == g_ktPid) ++good;', 'if (TargetPid(GetForegroundWindow()) != g_ktPid) ++good;'),
+('if (PidIn(dead, dn, pid[i]) || PidIn(bad, bn, pid[i])) continue;', 'if (PidIn(dead, dn, pid[i])) continue;'),
+('if (PidIn(dead, dn, pid[i]) || PidIn(bad, bn, pid[i])) continue;', 'if (PidIn(bad, bn, pid[i])) continue;'),
+('for (int pass = 0; pass < 3; ++pass) {\n        DWORD pid[MAX_CLIENTS];', 'for (int pass = 0; pass < 1; ++pass) {\n        DWORD pid[MAX_CLIENTS];'),
+('&& !g_dbgTried) { EnableDebugPriv();', ') { EnableDebugPriv();'),
+('GetLastError() == ERROR_ACCESS_DENIED && !g_dbgTried) { EnableDebugPriv(); h', 'true && !g_dbgTried) { EnableDebugPriv(); h'),
+('if (h && !TerminateProcess(h, 1)) { CloseHandle(h); h = NULL; }', 'if (h && !TerminateProcess(h, 1)) { h = NULL; }'),
+('if (hn > 0) WaitForMultipleObjects((DWORD)hn, hs, TRUE, 1000);', '(void)0;'),
+('hs, TRUE, 1000);', 'hs, TRUE, 100);'),
+('if (WaitForSingleObject(hs[j], 0) == WAIT_OBJECT_0) {', 'if (WaitForSingleObject(hs[j], 0) != WAIT_OBJECT_0) {'),
+('            CloseHandle(hs[j]);\n', '            (void)0;\n'),
+('*failed = bn;', '*failed = 0;'),
+('return dn;\n}', 'return dn + bn;\n}'),
+('if (!h) { if (bn < 3 * MAX_CLIENTS) bad[bn++] = pid[i]; continue; }', 'if (!h) { continue; }'),
+]
+SUITES['settings'] = [
+
+('theme || di->CtlID == IDC_MINGFX','theme'),
+(': c->mingfx != 0;',': c->sel != 0;'),
+('g_minGfx = c->mingfx != 0;','(void)0;'),
+('L"mingfx", g_minGfx ? L"1" : L"0", g_ini);\n    }\n    wchar_t oldDir','L"mingfx", g_minGfx ? L"0" : L"1", g_ini);\n    }\n    wchar_t oldDir'),
+('if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"mingfx"','WritePrivateProfileStringW(L"launch", L"mingfx"'),
+('CheckDlgButton(d, IDC_MINGFX, c->mingfx ? BST_CHECKED : BST_UNCHECKED);','(void)0;'),
+('c->mingfx = !c->mingfx;','c->mingfx = 1;'),
+('InvalidateRect(GetDlgItem(d, IDC_MINGFX), NULL, TRUE);','(void)0;'),
+('c->mingfx = IsDlgButtonChecked(d, IDC_MINGFX) == BST_CHECKED;','(void)0;'),
+('HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED','HIWORD(w) == BN_CLICKED'),
+('if (c && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED)) {','if (c) {'),
+('ctx.mingfx = g_minGfx ? 1 : 0;','ctx.mingfx = 0;'),
+('dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX','dk ? BS_OWNERDRAW : 0'),
+('PutW(p, 14);                                  // число','PutW(p, 13);                                  // число'),
+('312); PutW(p, 186);','312); PutW(p, 172);'),
+('8, 146, 180, 11, IDC_MINGFX','8, 130, 180, 11, IDC_MINGFX'),
+]
+TIMEOUT = {'queue': 60}
+suite = sys.argv[1] if len(sys.argv) > 1 else ''
+if suite not in SUITES: print('набор: ' + ' '.join(SUITES)); sys.exit(2)
+srcf = sys.argv[2] if len(sys.argv) > 2 else 'main.cpp'
+mx = int(sys.argv[3]) if len(sys.argv) > 3 else 10**9
+src = open(srcf, encoding='utf-8').read()
+muts = SUITES[suite][:mx]
+bad = 0
+for i, (a, b) in enumerate(muts):
+    if src.count(a) < 1: print("MUT %d: pattern not found: %s" % (i, a[:60].replace('\n', ' '))); bad += 1; continue
+    open('mut_main.cpp', 'w', encoding='utf-8').write(src.replace(a, b, 1))
     try:
-        r=subprocess.run(['bash','run_tests.sh','mut_main.cpp'],capture_output=True,text=True,timeout=300)
+        r = subprocess.run(['bash', 'run.sh', suite, 'mut_main.cpp'], capture_output=True, text=True, timeout=TIMEOUT.get(suite, 300))
     except subprocess.TimeoutExpired:
-        print('TIMEOUT (считается пойманной: тест завис) %d: %s'%(i,a[:50].replace('\n',' '))); continue
-    if i%10==0: print('progress',i,flush=True)
-    out=r.stdout+r.stderr
-    if r.returncode!=0 and 'checks=' not in out and 'ERROR: AddressSanitizer' not in out and 'runtime error' not in out:
-        print('COMPILE ERROR %d: %s'%(i,a[:60].replace('\n',' '))); bad+=1; continue
-    caught = r.returncode!=0
-    if not caught: print("NOT CAUGHT %d: %s -> %s"%(i,a[:60].replace('\n',' '),b[:40].replace('\n',' '))); bad+=1
-print("mutations=%d notcaught/missing=%d"%(len(muts),bad))
+        print('TIMEOUT (считается пойманной) %d: %s' % (i, a[:50].replace('\n', ' '))); continue
+    o = r.stdout + r.stderr
+    if r.returncode != 0 and 'checks=' not in o and 'ERROR: AddressSanitizer' not in o and 'runtime error' not in o:
+        print('COMPILE ERROR %d: %s' % (i, a[:60].replace('\n', ' '))); bad += 1; continue
+    if r.returncode == 0: print("NOT CAUGHT %d: %s -> %s" % (i, a[:60].replace('\n', ' '), b[:40].replace('\n', ' '))); bad += 1
+print("%s: mutations=%d notcaught/missing=%d" % (suite, len(muts), bad))
