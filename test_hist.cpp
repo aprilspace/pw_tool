@@ -85,37 +85,67 @@ int main() {
     CHECK(HistTodayFrom(LocalSecs(2026, 12, 3, 22, 59, 0), 1380) == 20789u * 86400u + 1380u * 60);
     CHECK(HistTodayFrom(LocalSecs(2026, 12, 3, 23, 0, 0), 1380) == 20790u * 86400u + 1380u * 60);
     CHECK(HistTodayFrom(5, 1) == 0);
-    // ---- последний статус аккаунта ----
+    // ---- состояние аккаунта: запуск, закрытие, отметка ----
     const unsigned FA = HistHash(L"a.bat"), FB = HistHash(L"b.bat");
-    HEv ev[8];
-    mk(ev[0], T0 - 90000, HE_WIN, 0, 1, 0, FA, L"a");        // вчера
-    mk(ev[1], T0 - 100, HE_WIN, 0, 1, 0, FA, L"a");
-    mk(ev[2], T0 - 90, HE_QUEUE, 1, 1, 3, 0, L"a");           // без хэша
-    mk(ev[3], T0 - 80, HE_KILL, 0, 1, 0, FA, L"a");
-    mk(ev[4], T0 - 70, HE_WIN, 1, 0, 0, FB, L"b");
-    mk(ev[5], T0 - 60, HE_KILL, 1, 0, 0, 0, L"notepad.exe");
-    mk(ev[6], T0 - 50, HE_CANCEL, 1, 0, 2, FA, L"");          // отмена: в статус не входит
-    mk(ev[7], T0 - 40, HE_GONE, 0, 1, 0, FB, L"b");
-    CHECK(HistLastFor(ev, 8, FA, 0) == 3 && HistLastFor(ev, 8, FB, 0) == 7 && HistLastFor(ev, 8, FA, T0 - 75) == -1 && HistLastFor(ev, 8, FB, T0 - 45) == 7);
-    CHECK(HistLastFor(ev, 8, 0, 0) == -1 && HistLastFor(ev, 8, HistHash(L"zz.bat"), 0) == -1 && HistLastFor(ev, 3, FA, T0 - 105) == 1 && HistLastFor(ev, 0, FA, 0) == -1);
-    { HEv w[3]; mk(w[0], T0 - 30, HE_GONE, 0, 1, 0, FB, L"b"); mk(w[1], T0 - 20, HE_MARK, 0, 1, 0, FB, L"b"); mk(w[2], T0 - 10, HE_QUEUE, 1, 1, 3, FB, L"b");
-      CHECK(HistLastFor(w, 3, FB, 0) == 1);                                                    // ручная отметка — тоже последнее событие аккаунта
-      HEv full; full.t = 7; full.type = HE_WIN; full.sub = 0; full.batch = 0; full.cnt = 0; full.fh = 1;
+    const unsigned T1 = LocalSecs(2026, 12, 3, 14, 0, 0);
+    HStat st; HEv v[8];
+    mk(v[0], T1 - 90000, HE_WIN, 0, 1, 0, FA, L"a");          // вчера
+    mk(v[1], T1, HE_WIN, 0, 1, 0, FA, L"a");
+    mk(v[2], T1 + 60, HE_WIN, 0, 1, 0, FB, L"b");
+    mk(v[3], T1 + 120, HE_QUEUE, 1, 1, 3, FA, L"a");
+    mk(v[4], T1 + 1200, HE_KILL, 0, 1, 0, FA, L"a");
+    mk(v[5], T1 + 1260, HE_CANCEL, 1, 0, 2, FA, L"");
+    mk(v[6], T1 + 1800, HE_WIN, 0, 1, 0, FA, L"a");
+    mk(v[7], T1 + 2400, HE_KILL, 2, 0, 2, 0, L"");            // «убить все»
+    HistStat(v, 6, FA, T1 - 10, &st); CHECK(st.win == 1 && st.close == 4 && st.mark == -1 && st.starts == 1);
+    HistStat(v, 6, FA, 0, &st); CHECK(st.win == 1 && st.starts == 2);
+    HistStat(v, 7, FA, T1 - 10, &st); CHECK(st.win == 6 && st.close == -1 && st.starts == 2);     // новый запуск сбрасывает прежнее закрытие
+    HistStat(v, 8, FA, T1 - 10, &st); CHECK(st.win == 6 && st.close == 7);
+    HistStat(v, 8, FB, 0, &st); CHECK(st.win == 2 && st.close == 7 && st.starts == 1);
+    HistStat(v, 8, 0, 0, &st); CHECK(st.win == -1 && st.close == -1 && st.mark == -1 && st.starts == 0);
+    { HEv z; mk(z, T1, HE_KILL, 1, 0, 0, 0, L"notepad.exe"); HistStat(&z, 1, 0, 0, &st); CHECK(st.close == -1); }   // хэш 0 — «файла нет»
+    HistStat(v, 8, FA, T1 + 1000, &st); CHECK(st.win == 6 && st.starts == 1);
+    HistStat(v, 5, FA, T1 + 1000, &st); CHECK(st.win == -1 && st.close == 4);                     // убийство без запуска в периоде
+    wchar_t o2[200];
+    HistStat(v, 6, FA, T1 - 10, &st); HistFmtRow(o2, 200, v, st, true, T1); CHECK(eqw(o2, L"запуск 14:00\tF12 14:20\tпроработан"));
+    HistStat(v, 7, FA, T1 - 10, &st); HistFmtRow(o2, 200, v, st, false, T1); CHECK(eqw(o2, L"запуск 14:30 (×2)\t—\tне отмечен"));
+    HistStat(v, 8, FB, 0, &st); HistFmtRow(o2, 200, v, st, false, T1); CHECK(eqw(o2, L"запуск 14:01\tубиты все 14:40\tне отмечен"));
+    HistStat(v, 8, HistHash(L"zz.bat"), 0, &st); HistFmtRow(o2, 200, v, st, false, T1); CHECK(eqw(o2, L"—\t—\tне отмечен"));
+    HistFmtRow(o2, 8, v, st, false, T1); CHECK(lstrlenW(o2) <= 7);
+    { HEv w[6];
+      mk(w[0], T1 - 90000, HE_WIN, 0, 1, 0, FA, L"a"); mk(w[1], T1 + 60, HE_GONE, 0, 1, 0, FA, L"a");
+      HistStat(w, 2, FA, 0, &st); HistFmtRow(o2, 200, w, st, false, T1); CHECK(eqw(o2, L"запуск 02.12 13:00\tпропало 14:01\tне отмечен"));
+      mk(w[2], T1 + 120, HE_KILL, 2, 0, 1, 0, L"");                                             // уже закрыт: «убить все» не затирает
+      HistStat(w, 3, FA, 0, &st); CHECK(st.close == 1);
+      mk(w[0], T1, HE_WIN, 1, 0, 0, FA, L"a"); mk(w[1], T1 + 60, HE_KILL, 2, 0, 1, 0, L"");       // неудачный запуск «убить все» не закрывает
+      HistStat(w, 2, FA, 0, &st); HistFmtRow(o2, 200, w, st, false, T1); CHECK(st.starts == 0 && eqw(o2, L"не удался 14:00\t—\tне отмечен"));
+      mk(w[0], T1, HE_WIN, 0, 0, 0, FA, L"a"); mk(w[1], T1 + 60, HE_WIN, 1, 0, 0, FA, L"a"); mk(w[2], T1 + 90, HE_WIN, 0, 0, 0, FA, L"a"); mk(w[3], T1 + 120, HE_WIN, 1, 0, 0, FA, L"a");
+      HistStat(w, 4, FA, 0, &st); HistFmtRow(o2, 200, w, st, false, T1); CHECK(st.starts == 2 && eqw(o2, L"не удался 14:02\t—\tне отмечен"));
+      mk(w[0], T1, HE_GONE, 1, 0, 0, FA, L"a"); mk(w[1], T1 + 3600, HE_MARK, 0, 0, 0, FA, L"a");
+      HistStat(w, 2, FA, 0, &st); CHECK(st.mark == 1);
+      HistFmtRow(o2, 200, w, st, true, T1); CHECK(eqw(o2, L"—\tне появилось 14:00\tпроработан, вручную 15:00"));
+      HistFmtRow(o2, 200, w, st, false, T1); CHECK(eqw(o2, L"—\tне появилось 14:00\tне отмечен"));
+      mk(w[1], T1 + 3600, HE_MARK, 1, 0, 0, FA, L"a"); HistStat(w, 2, FA, 0, &st);
+      HistFmtRow(o2, 200, w, st, false, T1); CHECK(eqw(o2, L"—\tне появилось 14:00\tснята 15:00"));
+      HistFmtRow(o2, 200, w, st, true, T1); CHECK(eqw(o2, L"—\tне появилось 14:00\tпроработан")); }
+    // ---- итог по аккаунтам ----
+    { HSum u = { 0, 0, 0, 0, 0, 0 }; HEv w[6];
+      mk(w[0], T1, HE_WIN, 0, 0, 0, FA, L"a"); mk(w[1], T1, HE_WIN, 1, 0, 0, FA, L"a"); mk(w[2], T1, HE_KILL, 0, 0, 0, FA, L"a");
+      mk(w[3], T1, HE_KILL, 2, 0, 1, 0, L""); mk(w[4], T1, HE_GONE, 0, 0, 0, FA, L"a"); mk(w[5], T1, HE_GONE, 1, 0, 0, FA, L"a");
+      HStat a = { 0, 2, -1, 1 }; HistSumAdd(&u, w, a);
+      HistFmtSum(o2, 200, u); CHECK(eqw(o2, L"Запущено: 1, убито по F12: 1, пропало: 0"));
+      a.win = 1; a.close = -1; HistSumAdd(&u, w, a);
+      a.win = -1; a.close = 3; HistSumAdd(&u, w, a);
+      a.close = 4; HistSumAdd(&u, w, a); HistSumAdd(&u, w, a);
+      a.close = 5; HistSumAdd(&u, w, a);
+      CHECK(u.run == 1 && u.fail == 1 && u.f12 == 1 && u.all == 1 && u.gone == 2 && u.noshow == 1);
+      HistFmtSum(o2, 200, u); CHECK(eqw(o2, L"Запущено: 1, убито по F12: 1, пропало: 2, убиты все: 1, не появилось: 1, не удалось: 1")); }
+    { HEv full; full.t = 7; full.type = HE_WIN; full.sub = 0; full.batch = 0; full.cnt = 0; full.fh = 1;
       for (int i = 0; i < HL_LOGIN; ++i) full.login[i] = L'x';                                  // без конца строки: в файл уходит 23 символа
       HistEncode(full, b); CHECK(b[16 + 2 * 23] == 0 && b[17 + 2 * 23] == 0 && HistDecode(b, &d) && lstrlenW(d.login) == 23);
       HistEncode(full, b); for (int i = 0; i < HL_LOGIN; ++i) { b[16 + 2 * i] = 'y'; b[17 + 2 * i] = 0; }   // повреждённый файл: нет нулевого символа
       CHECK(HistDecode(b, &d) && lstrlenW(d.login) == HL_LOGIN - 1); }
-    CHECK(HistLastFor(ev, 8, FA, T0 - 150) == 3 && HistLastFor(ev, 3, FA, T0 + 1) == -1);
-    HistFmtStatus(o, 200, NULL, T0); CHECK(eqw(o, L"не запускался"));
-    HistFmtStatus(o, 200, &ev[1], T0); CHECK(eqw(o, L"запущено в 14:03"));
-    HistFmtStatus(o, 200, &ev[0], T0); CHECK(eqw(o, L"запущено в 02.12 13:05"));                    // другой день — с датой
-    HistFmtStatus(o, 200, &ev[3], T0); CHECK(eqw(o, L"убито по F12 в 14:03"));
-    HistFmtStatus(o, 200, &ev[4], T0); CHECK(eqw(o, L"запуск не удался в 14:03"));
-    HistFmtStatus(o, 200, &ev[7], T0); CHECK(eqw(o, L"пропало само в 14:04"));
-    HEv m1; mk(m1, T0, HE_GONE, 1, 0, 0, FA, L"a"); HistFmtStatus(o, 200, &m1, T0); CHECK(wcsstr(o, L"не появилось в ") != NULL);
-    mk(m1, T0, HE_MARK, 0, 0, 0, FA, L"a"); HistFmtStatus(o, 200, &m1, T0); CHECK(wcsstr(o, L"отмечено вручную в ") != NULL);
-    mk(m1, T0, HE_MARK, 1, 0, 0, FA, L"a"); HistFmtStatus(o, 200, &m1, T0); CHECK(wcsstr(o, L"отметка снята вручную в ") != NULL);
-    HistFmtStatus(o, 8, &ev[1], T0); CHECK(lstrlenW(o) <= 7);
+
     // ---- обрезка по размеру и сроку ----
     CHECK(HistTargetRecs(512) == 6144 && HistTargetRecs(32) == 384 && HistTargetRecs(1) == 16 && HistTargetRecs(8192) == 98304);
     CHECK(!HistOverSize(524288ULL, 512) && HistOverSize(524289ULL, 512) && !HistOverSize(0, 32) && HistOverSize(32 * 1024ULL + 1, 32));

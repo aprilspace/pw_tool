@@ -289,6 +289,10 @@ static void test_plan() {
             PL(true, cpus, 1, avail, 0, dk, T, ac, cm, 0, dm, &z);
             CHECK(x.n == z.n && x.delay == z.delay && x.cap == z.cap && x.fit == z.fit);
         }
+    // ReserveFromMeasure: занято минус окна игры плюс запас
+    CHECK(ReserveFromMeasure(7168, 4000, 300) == 3168); CHECK(ReserveFromMeasure(7168, 4000, 3168) == 300); CHECK(ReserveFromMeasure(7168, 4000, 3167) == 301);
+    CHECK(ReserveFromMeasure(7168, 7168, 0) == 300); CHECK(ReserveFromMeasure(4000, 5000, 0) == 300); CHECK(ReserveFromMeasure(7168, 4000, 5000) == 300);
+    CHECK(ReserveFromMeasure(0, 0, 0) == 300); CHECK(ReserveFromMeasure(40000, 0, 0) == MAX_RESERVE_MB);
     // DemandPct: нагрузка клиента за время загрузки; расхождение с секундомером — замер недостоверен
     const unsigned long long S = 10000000ULL;                                                  // 1 с в единицах по 100 нс
     CHECK(DemandPct(45 * S, 45 * S, 45 * S) == 100); CHECK(DemandPct(27 * S, 45 * S, 45 * S) == 60); CHECK(DemandPct(90 * S, 45 * S, 45 * S) == 200);
@@ -386,8 +390,237 @@ static void test_fit() {
     wchar_t e[LA_LBL]; e[0] = 0; EscAmp(e, 5, L"a&b&c"); CHECK(lstrlenW(e) <= 4);
 }
 
+
+static void test_marks() {
+    // DaySerial
+    CHECK(DaySerial(1970, 1, 1) == 0); CHECK(DaySerial(2000, 3, 1) == 11017); CHECK(DaySerial(2026, 12, 3) == 20790);
+    CHECK(DaySerial(2024, 3, 1) - DaySerial(2024, 2, 28) == 2); CHECK(DaySerial(2025, 3, 1) - DaySerial(2025, 2, 28) == 1);
+    CHECK(DaySerial(2027, 1, 1) - DaySerial(2026, 12, 31) == 1); CHECK(DaySerial(1969, 12, 31) == -1); CHECK(DaySerial(0, 1, 1) == -719528); CHECK(DaySerial(0, 3, 1) == -719528 + 60);
+    // сброс по расписанию 00:01 (минута 1)
+    int d = 20790;
+    CHECK(ResetSched(d, 0, 1) == d - 1); CHECK(ResetSched(d, 1, 1) == d); CHECK(ResetSched(d, 1439, 1) == d);
+    CHECK(!ResetDue(d, 0, 1, d - 1)); CHECK(ResetDue(d, 1, 1, d - 1)); CHECK(!ResetDue(d, 1, 1, d)); CHECK(!ResetDue(d, 700, 1, d));
+    CHECK(!ResetDue(d, 700, 1, d + 5));                        // часы переведены назад: не сбрасываем
+    CHECK(ResetDue(d, 700, 1, d - 2));                         // пропущенный: программа не работала несколько суток
+    CHECK(ResetDue(d + 3, 5, 1, d)); CHECK(!ResetDue(d, 1380, 1380 + 0, d)); CHECK(ResetDue(d, 1380, 1380, d - 1));
+    CHECK(!ResetDue(d, 1379, 1380, d - 1));                    // 22:59 при сбросе в 23:00: вчерашний уже был
+    // ParseHM / FmtHM
+    CHECK(ParseHM(L"00:01") == 1); CHECK(ParseHM(L"0:01") == 1); CHECK(ParseHM(L"23:59") == 1439); CHECK(ParseHM(L"7.05") == 425);
+    CHECK(ParseHM(L"24:00") == -1); CHECK(ParseHM(L"12:60") == -1); CHECK(ParseHM(L"12:5") == -1); CHECK(ParseHM(L"") == -1);
+    CHECK(ParseHM(L"1230") == -1); CHECK(ParseHM(L"12:30x") == -1); CHECK(ParseHM(L"ab:cd") == -1); CHECK(ParseHM(L"123:00") == -1);
+    wchar_t hm[8]; FmtHM(hm, 8, 1); CHECK(eqw(hm, L"00:01")); FmtHM(hm, 8, 1439); CHECK(eqw(hm, L"23:59")); FmtHM(hm, 8, 725); CHECK(eqw(hm, L"12:05"));
+    FmtHM(hm, 8, -3); CHECK(eqw(hm, L"00:00")); FmtHM(hm, 8, 5000); CHECK(eqw(hm, L"00:00"));
+    // отметки аккаунтов и пачек
+    reset(); g_doneN = 0;
+    for (int i = 0; i < 6; ++i) { wchar_t f[16]; swprintf(f, 16, L"m%d.bat", i); addAcc(L"u", f); }
+    g_perBatch = 3;
+    CHECK(!BatchDone(0)); CHECK(DoneAdd(L"m0.bat")); CHECK(!DoneAdd(L"M0.BAT")); CHECK(AccDone(0) && !AccDone(1));
+    CHECK(DoneAdd(L"m1.bat")); CHECK(!BatchDone(0)); CHECK(DoneAdd(L"m2.bat")); CHECK(BatchDone(0) && !BatchDone(1));
+    CHECK(!BatchDone(7)); CHECK(!AccDone(-1) && !AccDone(99)); CHECK(!DoneAdd(L""));
+    g_acc[1].single = 1;                                        // вне пачек: пачка 0 теперь из m0, m2, m3
+    CHECK(!BatchDone(0)); CHECK(AccDone(1));
+    g_acc[1].single = 0; DoneClear(); CHECK(g_doneN == 0 && !AccDone(0) && !BatchDone(0));
+    CHECK(AccByFile(L"M3.bat") == 3 && AccByFile(L"zz.bat") == -1);
+    // переполнение: устаревшие отметки вычищаются
+    DoneClear(); for (int i = 0; i < MAX_ACC; ++i) { wchar_t f[16]; swprintf(f, 16, L"old%02d.bat", i); CHECK(DoneAdd(f)); }
+    CHECK(g_doneN == MAX_ACC); CHECK(DoneAdd(L"m4.bat") && g_doneN == 1 && AccDone(4));
+    // статистика
+    Hist h; h.n = 0; h.pos = 0; for (int i = 0; i < HIST_N; ++i) h.v[i] = 0;
+    CHECK(HistAvg(&h) == 0); CHECK(!HistAdd(&h, 2)); CHECK(!HistAdd(&h, MAX_SAMPLE_S + 1)); CHECK(h.n == 0);
+    CHECK(HistAdd(&h, 100)); CHECK(HistAdd(&h, 200)); CHECK(h.n == 2 && HistAvg(&h) == 150);
+    CHECK(HistAdd(&h, MIN_SAMPLE_S)); CHECK(HistAdd(&h, MAX_SAMPLE_S));
+    for (int i = 0; i < 100; ++i) HistAdd(&h, 60);
+    CHECK(h.n == HIST_N && HistAvg(&h) == 60 && h.pos >= 0 && h.pos < HIST_N);
+    // прогноз
+    Fc f;
+    FcCalc(0, 0, 0, 3, 10, &f); CHECK(f.few && f.win == DEF_WIN_S && f.batch == 3 * DEF_WIN_S && f.sess == 10 * DEF_WIN_S);   // замеров нет: оценка
+    FcCalc(120, 10, 0, 3, 10, &f); CHECK(!f.few && f.win == 120 && f.batch == 360 && f.sess == 1200);
+    FcCalc(120, HIST_MIN_N, 30, 1, 1, &f); CHECK(!f.few && f.win == 90 && f.batch == 90 && f.sess == 90);
+    FcCalc(120, HIST_MIN_N - 1, 30, 1, 1, &f); CHECK(f.few);
+    FcCalc(120, 9, 500, 2, 5, &f); CHECK(f.win == 0 && f.batch == 120 && f.sess == 480);    // окно сидит дольше обычного
+    FcCalc(120, 9, 0, 0, 0, &f); CHECK(f.win == 0 && f.batch == 0 && f.sess == 0);          // осталось 0
+    FcCalc(120, 9, 10, 9, 4, &f); CHECK(f.batch == f.sess);                                 // в пачке не больше, чем в сессии
+    FcCalc(120, 9, 10, 0, 4, &f); CHECK(f.batch == 0 && f.sess == 110 + 360);
+}
+
+// ---- ники: перекодировка, разбор role:, подписи, ini ----
+static int encBytes(const wchar_t* s, int enc, unsigned char* by) {   // enc: 0 cp1251, 1 UTF-8, 2 cp866
+    int n = 0;
+    for (; *s; ++s) {
+        unsigned c = (unsigned)*s;
+        if (enc == 1) {
+            if (c < 0x80) by[n++] = (unsigned char)c;
+            else if (c < 0x800) { by[n++] = (unsigned char)(0xC0 | (c >> 6)); by[n++] = (unsigned char)(0x80 | (c & 0x3F)); }
+            else { by[n++] = (unsigned char)(0xE0 | (c >> 12)); by[n++] = (unsigned char)(0x80 | ((c >> 6) & 0x3F)); by[n++] = (unsigned char)(0x80 | (c & 0x3F)); }
+        } else {
+            by[n++] = (unsigned char)WToByte((wchar_t)c, enc == 2);
+        }
+    }
+    return n;
+}
+// как строка попадает в командную строку игры: батник в кодировке enc читает cmd.exe по кодовой странице консоли (cp866 или cp1251)
+static void viaCmd(const wchar_t* nick, int enc, bool oem866, wchar_t* out) {
+    unsigned char by[64];
+    int n = encBytes(nick, enc, by);
+    for (int i = 0; i < n; ++i) out[i] = oem866 ? Cp866ToW(by[i]) : Cp1251ToW(by[i]);
+    out[n] = 0;
+}
+
+static void test_nick() {
+    // таблицы и UTF-8
+    CHECK(Cp866ToW(0x80) == 0x0410 && Cp866ToW(0xAF) == 0x043F && Cp866ToW(0xE0) == 0x0440 && Cp866ToW(0xEF) == 0x044F && Cp866ToW(0xF0) == 0x0401 && Cp866ToW(0xF1) == 0x0451);
+    CHECK(Cp866ToW(0xCD) == 0x2550 && Cp866ToW(0xB0) == 0x2591 && Cp866ToW(0xDF) == 0x2580 && Cp866ToW(0xFF) == 0x00A0 && Cp866ToW(0x41) == L'A');
+    CHECK(Cp1251ToW(0xC0) == 0x0410 && Cp1251ToW(0xFF) == 0x044F && Cp1251ToW(0xA8) == 0x0401 && Cp1251ToW(0xB8) == 0x0451 && Cp1251ToW(0x9D) == 0x045C && Cp1251ToW(0x98) == 0xFFFD && Cp1251ToW(0xB9) == 0x2116);
+    CHECK(WToByte(L'Я', false) == 0xDF && WToByte(L'я', true) == 0xEF && WToByte(L'Ё', true) == 0xF0 && WToByte(L'a', true) == 'a' && WToByte(0x4E2D, false) == -1 && WToByte(0xFFFD, false) == -1);
+    for (int b = 0x80; b < 0x100; ++b) {                                         // таблицы обратимы
+        CHECK(WToByte(Cp866ToW((unsigned char)b), true) == b);
+        if (b != 0x98) CHECK(WToByte(Cp1251ToW((unsigned char)b), false) == b);
+    }
+    wchar_t w[32];
+    const unsigned char u1[] = { 0xD0, 0x9D, 0xD0, 0xB8, 0xD0, 0xBA };
+    CHECK(Utf8ToW(u1, 6, w, 32) == 3 && eqw(w, L"Ник"));
+    const unsigned char u2[] = { 'a', 0xE2, 0x82, 0xAC };
+    CHECK(Utf8ToW(u2, 4, w, 32) == 2 && w[1] == 0x20AC);
+    const unsigned char bad1[] = { 0xD0 }, bad2[] = { 0xC0, 0x80 }, bad3[] = { 0xED, 0xA0, 0x80 }, bad4[] = { 0xE0, 0x80, 0x80 }, bad5[] = { 0xF0, 0x9F, 0x98, 0x80 }, bad6[] = { 0xCD, 0xE8, 0xEA }, bad7[] = { 0xD0, 0x41 };
+    CHECK(Utf8ToW(bad1, 1, w, 32) == -1 && Utf8ToW(bad2, 2, w, 32) == -1 && Utf8ToW(bad3, 3, w, 32) == -1 && Utf8ToW(bad4, 3, w, 32) == -1 && Utf8ToW(bad5, 4, w, 32) == -1 && Utf8ToW(bad6, 3, w, 32) == -1 && Utf8ToW(bad7, 2, w, 32) == -1);
+    CHECK(Utf8ToW(u1, 6, w, 3) == -1 && Utf8ToW(u1, 6, w, 4) == 3);              // буфер мал
+    // мусор / плохие символы
+    CHECK(NickBad(L"Ник_1 x") == 0 && NickBad(L"═Ник") == 1 && NickBad(L"Ђ") == 1 && NickBad(L"ґіїє") == 0 && NickBad(L"\u00A0") == 1 && NickBad(L"a\u2116") == 1);
+    CHECK(Cp866ToW(0xC0) == 0x2514 && Cp866ToW(0xC1) == 0x2534 && Cp866ToW(0xD9) == 0x2518 && Cp866ToW(0xFC) == 0x2116 && Cp866ToW(0xFE) == 0x25A0);
+    CHECK(Cp1251ToW(0x80) == 0x0402 && Cp1251ToW(0x81) == 0x0403 && Cp1251ToW(0xA5) == 0x0490 && Cp1251ToW(0xB4) == 0x0491 && Cp1251ToW(0xAF) == 0x0407 && Cp1251ToW(0xB2) == 0x0406);
+    CHECK(NickBad(L"\x01") == 1 && NickBad(L"\x7F") == 1 && NickBad(L"ёЁ") == 0 && NickBad(L"Ґґ") == 0);
+    CHECK(NickPenalty(L"ник") == 0 && NickPenalty(L"эшъ") == 3 && NickPenalty(L"Ъ") == 1 && NickPenalty(L"ґ") == 3);
+
+    // восстановление: батник в cp1251 / UTF-8 / cp866, cmd читал по cp866 (обычный случай) и по cp1251
+    static const wchar_t* const nicks[] = { L"Ник", L"ник", L"Вася", L"никнейм", L"Ёжик", L"Мастер_1", L"Шухер", L"Крот", L"Игорь", L"Lord_Вася",
+                                            L"Анюта", L"олег", L"тест", L"Маг", L"мама", L"Dark", L"Я", L"Эльф", L"воин", L"Щука", L"Ёё" };
+    for (int e = 0; e < 3; ++e) for (int oem = 0; oem < 2; ++oem) for (unsigned k = 0; k < sizeof nicks / sizeof nicks[0]; ++k) {
+        wchar_t s[64], o[64];
+        viaCmd(nicks[k], e, oem == 0, s);
+        RecoverNick(s, nicks[k], o, 40);                                          // ник из батника известен: всегда верно
+        CHECK(eqw(o, nicks[k]));
+        RecoverNick(s, L"", o, 40);                                               // без батника: должно получиться само
+        if (oem == 0) CHECK(eqw(o, nicks[k]));                                    // консоль cp866 (обычный случай); при консоли cp1251 без батника часть ников неоднозначна
+    }
+    // без батника: ожидаемые случаи, которые обязаны восстанавливаться
+    {
+        static const wchar_t* const must[] = { L"Ник", L"ник", L"Вася", L"никнейм", L"Мастер_1", L"Игорь", L"Lord_Вася", L"Анюта", L"олег", L"Крот" };
+        for (int e = 0; e < 2; ++e) for (unsigned k = 0; k < sizeof must / sizeof must[0]; ++k) {      // cp1251 и UTF-8 при cp866 консоли
+            wchar_t s[64], o[64];
+            viaCmd(must[k], e, true, s);
+            RecoverNick(s, L"", o, 40);
+            CHECK(eqw(o, must[k]));
+        }
+        for (unsigned k = 0; k < sizeof must / sizeof must[0]; ++k) {                                  // уже верная строка (cp866 в батнике): не портим
+            wchar_t o[64];
+            RecoverNick(must[k], L"", o, 40);
+            CHECK(eqw(o, must[k]));
+        }
+    }
+    wchar_t o[64];
+    RecoverNick(L"рст", L"", o, 40); CHECK(eqw(o, L"рст"));                          // два правдоподобных варианта поровну: остаётся строка как есть
+    RecoverNick(L"░═шъ", L"", o, 40); CHECK(eqw(o, L"°Ник"));                      // чистого варианта нет: берётся с наименьшим мусором
+    RecoverNick(L"эшъ\u4E2D", L"", o, 40); CHECK(eqw(o, L"эшъ\u4E2D"));            // символ вне кодовых страниц: вариантов нет
+    RecoverNick(L"Vasya_1", L"Другой", o, 40); CHECK(eqw(o, L"Vasya_1"));          // ASCII не трогаем (даже если ник батника другой)
+    RecoverNick(L"", L"Ник", o, 40); CHECK(o[0] == 0);
+    RecoverNick(L"░▒", L"Вася", o, 40); CHECK(eqw(o, L"Вася"));                    // мусор не восстановился: ник из батника
+    RecoverNick(L"░▒", L"", o, 40); CHECK(eqw(o, L"░▒"));                          // и батника нет: остаётся как есть
+    RecoverNick(L"═\u4E2D", L"", o, 40); CHECK(o[0] != 0);                          // символ вне кодовых страниц не ломает
+    { wchar_t s[64], t[64]; viaCmd(L"никнейм", 0, true, s);
+      RecoverNick(s, L"ник", o, 40); CHECK(eqw(o, L"никнейм")); }                   // батник изменили после запуска: верен ник окна, а не батника
+    { wchar_t s[64]; viaCmd(L"Ник", 0, true, s); RecoverNick(s, L"", o, 4); CHECK(lstrlenW(o) <= 3); }   // маленький выход
+    { wchar_t s[64]; for (int i = 0; i < 60; ++i) s[i] = 0x2550; s[60] = 0; RecoverNick(s, L"", o, 40); CHECK(lstrlenW(o) <= 39); }   // длинная строка без мусора буфера
+
+    // ник из байтов батника
+    char r[64];
+    strcpy(r, "Vasya"); DecodeBatText(r, w, 24); CHECK(eqw(w, L"Vasya"));
+    r[0] = 0; DecodeBatText(r, w, 24); CHECK(w[0] == 0);
+    for (unsigned k = 0; k < sizeof nicks / sizeof nicks[0]; ++k) {
+        unsigned char by[64];
+        int n = encBytes(nicks[k], 1, by); by[n] = 0; DecodeBatText((const char*)by, w, 24); CHECK(eqw(w, nicks[k]));       // UTF-8
+        n = encBytes(nicks[k], 0, by); by[n] = 0; DecodeBatText((const char*)by, w, 24);
+        CHECK(eqw(w, nicks[k]));
+        n = encBytes(nicks[k], 2, by); by[n] = 0; DecodeBatText((const char*)by, w, 24);
+        if (!eqw(nicks[k], L"Ёё")) CHECK(eqw(w, nicks[k]));                        // «Ёё» в cp866 и «рс» в cp1251 одинаково правдоподобны
+    }
+    { unsigned char by[64]; int n = encBytes(L"Вася_1", 0, by); by[n] = 0; DecodeBatText((const char*)by, w, 24); CHECK(eqw(w, L"Вася_1")); }
+    { unsigned char by[64]; int n = encBytes(L"Вася_1", 2, by); by[n] = 0; DecodeBatText((const char*)by, w, 24); CHECK(eqw(w, L"Вася_1")); }
+    { unsigned char by[64]; int n = encBytes(L"никнейм", 0, by); by[n] = 0; DecodeBatText((const char*)by, w, 24); CHECK(eqw(w, L"никнейм")); }
+    { unsigned char by[64]; int n = encBytes(L"никнейм", 2, by); by[n] = 0; DecodeBatText((const char*)by, w, 24); CHECK(eqw(w, L"никнейм")); }
+    { unsigned char by[64]; int n = encBytes(L"Вася_Вася_Вася_Вася_Вася_Вася", 1, by); by[n] = 0; DecodeBatText((const char*)by, w, 8); CHECK(lstrlenW(w) <= 7); }
+
+    // разбор role: в батнике
+    char lg[32], rl[32];
+    const char* b1 = "start ElementClient.exe startbypatcher user:a pwd:b role:Vasya\r\n";
+    CHECK(ParseBat(b1, (int)strlen(b1), lg, 32, rl, 32) && !strcmp(lg, "a") && !strcmp(rl, "Vasya"));
+    const char* b2 = "start ElementClient.exe startbypatcher role:\xCD\xE8\xEA user:a pwd:b";               // сырые байты cp1251, роль первой, без конца строки
+    CHECK(ParseBat(b2, (int)strlen(b2), lg, 32, rl, 32) && !strcmp(rl, "\xCD\xE8\xEA") && !strcmp(lg, "a"));
+    const char* b3 = "start ElementClient.exe startbypatcher user:a pwd:b role:\"Two Words\" x\r\n";
+    CHECK(ParseBat(b3, (int)strlen(b3), lg, 32, rl, 32) && !strcmp(rl, "Two Words"));
+    const char* b4 = "start ElementClient.exe startbypatcher user:a pwd:b\r\n";
+    CHECK(ParseBat(b4, (int)strlen(b4), lg, 32, rl, 32) && rl[0] == 0);
+    const char* b5 = "start ElementClient.exe startbypatcher user:a pwd:b xrole:Nope\r\n";               // ключ внутри слова
+    CHECK(ParseBat(b5, (int)strlen(b5), lg, 32, rl, 32) && rl[0] == 0);
+    const char* b6 = "start ElementClient.exe startbypatcher user:a pwd:b role:\"Unclosed\r\nnext line role:No";   // незакрытая кавычка: до конца строки
+    CHECK(ParseBat(b6, (int)strlen(b6), lg, 32, rl, 32) && !strcmp(rl, "Unclosed"));
+    const char* b7 = "start ElementClient.exe startbypatcher user:a pwd:b role:0123456789012345678901234567890123456789";
+    CHECK(ParseBat(b7, (int)strlen(b7), lg, 32, rl, 8) && strlen(rl) == 7);                                // обрезка по cap
+    const char* b8 = "start ElementClient.exe startbypatcher user:a pwd:b role:\r\nrem role:Zzz";           // пустое значение
+    CHECK(ParseBat(b8, (int)strlen(b8), lg, 32, rl, 32) && rl[0] == 0);
+    const char* b9 = "start ElementClient.exe startbypatcher user:a pwd:b \"role:Q\"";                    // ключ после кавычки
+    CHECK(ParseBat(b9, (int)strlen(b9), lg, 32, rl, 32) && !strcmp(rl, "Q"));
+    CHECK(ParseBat(b1, (int)strlen(b1), lg, 32) && !strcmp(lg, "a"));                                      // прежний вызов без ника работает
+    CHECK(!ParseBat("echo hi\r\n", 9, lg, 32, rl, 32));
+    CHECK(FindKeyA("a role:x", 8, "role:") == 2 && FindKeyA("arole:x", 7, "role:") == -1 && FindKeyA("role:x", 6, "role:") == 0 && FindKeyA("a\trole:", 7, "role:") == 2);
+
+    // список: ник и подписи
+    reset(); g_nameMode = 0;
+    addAcc(L"vasya", L"a.bat"); addAcc(L"petya", L"b.bat"); addAcc(L"same", L"c.bat");
+    CopyStr(g_acc[0].nick, L"Вася", LA_NICK_LEN); CopyStr(g_acc[2].nick, L"same", LA_NICK_LEN);
+    wchar_t lb[80];
+    AccLabelM(g_acc[0], 0, lb, 80); CHECK(eqw(lb, L"Вася")); AccLabelM(g_acc[1], 0, lb, 80); CHECK(eqw(lb, L"petya"));
+    AccLabelM(g_acc[0], 1, lb, 80); CHECK(eqw(lb, L"vasya")); AccLabelM(g_acc[0], 2, lb, 80); CHECK(eqw(lb, L"Вася (vasya)"));
+    AccLabelM(g_acc[1], 2, lb, 80); CHECK(eqw(lb, L"petya")); AccLabelM(g_acc[2], 2, lb, 80); CHECK(eqw(lb, L"same"));
+    AccLabelM(g_acc[0], 7, lb, 80); CHECK(eqw(lb, L"Вася"));                       // неизвестный режим = как 0
+    AccLabelM(g_acc[0], 2, lb, 8); CHECK(lstrlenW(lb) <= 7);
+    wchar_t em[80]; em[0] = 0; EscAcc(em, 80, g_acc[0]); CHECK(eqw(em, L"Вася"));
+    CopyStr(g_acc[1].nick, L"A&B", LA_NICK_LEN); em[0] = 0; EscAcc(em, 80, g_acc[1]); CHECK(eqw(em, L"A&&B"));
+    g_nameMode = 1; em[0] = 0; EscAcc(em, 80, g_acc[0]); CHECK(eqw(em, L"vasya"));
+    g_nameMode = 2; em[0] = 0; EscAcc(em, 80, g_acc[0]); CHECK(eqw(em, L"Вася (vasya)"));
+    // подпись пачки: ник вместо логина
+    reset(); g_nameMode = 0; g_perBatch = 3;
+    addAcc(L"vasya", L"a.bat"); addAcc(L"petya", L"b.bat"); addAcc(L"x", L"c.bat");
+    CopyStr(g_acc[0].nick, L"Вася", LA_NICK_LEN);
+    { int idx[3] = { 0, 1, 2 }; wchar_t out[LA_LBL];
+      FitLogins(out, LA_LBL, L"P: ", idx, 3, 10000, meas7); CHECK(eqw(out, L"P: Вася, petya, x"));
+      g_nameMode = 1; FitLogins(out, LA_LBL, L"P: ", idx, 3, 10000, meas7); CHECK(eqw(out, L"P: vasya, petya, x"));
+      g_nameMode = 2; FitLogins(out, LA_LBL, L"P: ", idx, 3, 10000, meas7); CHECK(eqw(out, L"P: Вася (vasya), petya, x"));
+      g_nameMode = 0; }
+    // ini: ник — необязательное четвёртое поле
+    { Acc a; wchar_t v[LA_LBL];
+      reset(); addAcc(L"vasya", L"acc 1.bat", 1); CopyStr(g_acc[0].nick, L"Вася", LA_NICK_LEN);
+      CHECK(AccToValue(g_acc[0], v, LA_LBL) && eqw(v, L"1|vasya|acc 1.bat|Вася"));
+      CHECK(ParseAccValue(v, a) && a.single == 1 && eqw(a.login, L"vasya") && eqw(a.file, L"acc 1.bat") && eqw(a.nick, L"Вася"));
+      CHECK(ParseAccValue(L"0|a|x.bat", a) && a.nick[0] == 0);                    // старый формат; ник от прежней записи не «залипает»
+      CHECK(ParseAccValue(L"0|a|x.bat|", a) && a.nick[0] == 0);
+      CHECK(ParseAccValue(L"0|a|x.bat|0123456789012345678901234567890123456789", a) && lstrlenW(a.nick) == LA_NICK_LEN - 1);
+      CHECK(!ParseAccValue(L"0|a|..\\x.bat|Ник", a)); CHECK(!ParseAccValue(L"0|a||Ник", a)); CHECK(!ParseAccValue(L"0|a|x.exe|Ник", a));
+      CHECK(!ParseAccValue(L"0|a|0123456789012345678901234567890123456789012345678901234567890123.bat|Ник", a));   // имя файла длиннее записи
+      CHECK(!AccToValue(g_acc[0], v, 12));                                         // не поместилось
+      g_acc[0].nick[0] = 0; CHECK(AccToValue(g_acc[0], v, LA_LBL) && eqw(v, L"1|vasya|acc 1.bat")); }
+    // просмотр и слияние
+    reset();
+    ScanAdd(L"b.bat", L"bb", L"Борис"); ScanAdd(L"a.bat", L"aa", L"A|B"); ScanAdd(L"c.bat", L"cc");
+    CHECK(g_scanN == 3 && eqw(g_scan[0].nick, L"A_B") && eqw(g_scan[1].nick, L"Борис") && g_scan[2].nick[0] == 0);   // ник едет вместе с записью при сортировке
+    CHECK(MergeScan(false) == 3 && eqw(g_acc[0].nick, L"A_B") && eqw(g_acc[1].nick, L"Борис") && g_acc[2].nick[0] == 0);
+    g_scanN = 0; ScanAdd(L"b.bat", L"bb", L"Новый"); ScanAdd(L"a.bat", L"aa");
+    CHECK(MergeScan(false) == 0 && eqw(g_acc[1].nick, L"Новый") && g_acc[0].nick[0] == 0);                    // ник обновляется, в том числе на пустой
+    AccMove(1, -1); CHECK(eqw(g_acc[0].nick, L"Новый") && g_acc[1].nick[0] == 0);                              // перестановка переносит ник
+    AccDel(0); CHECK(g_accN == 2 && g_acc[0].nick[0] == 0 && g_acc[1].nick[0] == 0);
+}
+
 int main() {
-    test_parse(); test_names(); test_batches(); test_edit(); test_scan_merge(); test_ini(); test_three_state(); test_plan(); test_fit();
+    test_parse(); test_names(); test_nick(); test_batches(); test_edit(); test_scan_merge(); test_ini(); test_three_state(); test_plan(); test_fit(); test_marks();
     printf("checks=%d fails=%d\n", checks, fails);
     return fails ? 1 : 0;
 }

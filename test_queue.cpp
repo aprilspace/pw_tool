@@ -23,16 +23,25 @@ static int g_running;                        // сколько клиентов 
 static unsigned g_availMb = 4000;            // свободная ОЗУ «сейчас» (модель: freeTotal - running*clientMb)
 static bool g_modelRam;                      // true: свободная ОЗУ считается от числа окон
 static unsigned g_freeTotal;
-static bool g_timer; static int g_toasts; static wchar_t g_lastToast[120];
+static bool g_timer; static int g_toasts; static wchar_t g_lastToast[700];
 static int g_launched[200]; static int g_launchedN; static int g_failIdx = -1;
 static DWORD GetTickCount() { return g_now; }
 static int FindTargets(DWORD*) { return g_running; }
 static BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX* m) { m->ullAvailPhys = (ULONGLONG)(g_modelRam ? (g_freeTotal > (unsigned)g_running * (unsigned)g_clientMb ? g_freeTotal - (unsigned)g_running * (unsigned)g_clientMb : 0) : g_availMb) << 20; return 1; }
 static void SetTimer(HWND, UINT, UINT, void*) { g_timer = true; }
 static void KillTimer(HWND, UINT) { g_timer = false; }
-static void ShowToast(const wchar_t* t) { ++g_toasts; CopyStr(g_lastToast, t, 120); }
+static UINT g_lastMs; static void ShowToast(const wchar_t* t, UINT ms = 2500) { ++g_toasts; g_lastMs = ms; CopyStr(g_lastToast, t, 700); }
 static bool LaunchBat(int i) { g_launched[g_launchedN++] = i; if (i == g_failIdx) return false; ++g_running; return true; }
 static void RearmHook() {}
+static int g_gfxCalls; static bool g_gfxFail;
+static bool SetMinGraphics() { ++g_gfxCalls; return !g_gfxFail; }
+static int g_trkCalls; static void TrkLaunched(int) { ++g_trkCalls; }
+// история: заглушка записывает события (тип, подтип, пачка, число, логин)
+static int g_hlN, g_hlType[300], g_hlSub[300], g_hlBatch[300], g_hlCnt[300]; static wchar_t g_hlLogin[300][32];
+static void HistLog(int type, int sub, int batch, int cnt, const wchar_t* login, const wchar_t*) {
+    if (g_hlN >= 300) return;
+    g_hlType[g_hlN] = type; g_hlSub[g_hlN] = sub; g_hlBatch[g_hlN] = batch; g_hlCnt[g_hlN] = cnt; CopyStr(g_hlLogin[g_hlN], login ? login : L"", 32); ++g_hlN;
+}
 #define LQ_BEGIN
 #include "queue_extract.inc"
 
@@ -41,7 +50,7 @@ static int fails = 0, checks = 0;
 static void reset() {
     g_accN = 0; memset(g_acc, 0, sizeof g_acc); g_perBatch = 4; g_delay = 5; g_clientMb = 300;
     g_lqOn = false; g_timer = false; g_toasts = 0; g_launchedN = 0; g_running = 0; g_modelRam = false; g_availMb = 4000; g_failIdx = -1; g_lastToast[0] = 0;
-    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_now = 100000;
+    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0;
     for (int i = 0; i < 40; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[g_accN].login, L"u", LA_LOGIN_LEN); CopyStr(g_acc[g_accN].file, f, LA_FILE_LEN); ++g_accN; }
 }
 // прогон: каждую секунду таймер вызывает LaunchStep; окно закрывается через hold с после запуска; возвращает макс. число открытых
@@ -62,7 +71,108 @@ static int run(int holdS, int maxSec, int* closedAt) {
     return maxRun;
 }
 
+// ---- определение графики: настоящий код из main.cpp на поддельной файловой системе ----
+namespace gfx {
+typedef void* HANDLE; typedef void* HMODULE; typedef unsigned long DWORD;
+#define MAX_PATH 260
+#define FALSE 0
+#define INVALID_HANDLE_VALUE ((HANDLE)-1)
+#define INVALID_FILE_ATTRIBUTES 0xFFFFFFFFul
+#define FILE_ATTRIBUTE_DIRECTORY 0x10
+#define FILE_ATTRIBUTE_READONLY 1
+#define FILE_ATTRIBUTE_NORMAL 0x80
+#define GENERIC_READ 1
+#define GENERIC_WRITE 2
+#define FILE_SHARE_READ 1
+#define FILE_SHARE_WRITE 2
+#define FILE_SHARE_DELETE 4
+#define CREATE_NEW 1
+#define OPEN_EXISTING 3
+#define ERROR_FILE_NOT_FOUND 2
+#define ERROR_PATH_NOT_FOUND 3
+#define ERROR_ACCESS_DENIED 5
+#define ERROR_FILE_EXISTS 80
+#define NIM_MODIFY 1
+#define MOVEFILE_REPLACE_EXISTING 1
+#define F_CUR L"cur"
+#define F_MIN L"min"
+#define F_USUAL L"usual"
+static const char INI_MIN[] = "DEFMIN"; static const char INI_USUAL[] = "DEFUSUAL";
+struct F { bool have, locked; char d[2000]; int n; } fs[5];       // 0 cur, 1 min, 2 usual, 3-4 временные
+static DWORD attr[5]; static bool moveFail, writeFail;
+static int pos[5], openN, notes; static DWORD err; static bool readFail;
+static wchar_t g_dir[MAX_PATH];
+static int id(const wchar_t* p) { int i = p[0] == L'c' ? 0 : p[0] == L'm' ? 1 : 2; return wcsstr(p, L".tmp") ? i + 2 : i; }
+static bool MakePath(wchar_t* o, const wchar_t*, const wchar_t* n) { CopyStr(o, n, MAX_PATH); return true; }
+static HANDLE CreateFileW(const wchar_t* p, int, int, void*, int mode, int, void*) {
+    int i = id(p);
+    if (mode == CREATE_NEW) { if (fs[i].have) { err = ERROR_FILE_EXISTS; return INVALID_HANDLE_VALUE; } fs[i].have = true; fs[i].n = 0; }
+    else if (!fs[i].have || fs[i].locked) { err = fs[i].have ? 32 : ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
+    pos[i] = 0; ++openN; return (HANDLE)(long long)(i + 1);
+}
+static int hi(HANDLE h) { return (int)(long long)h - 1; }
+static int ReadFile(HANDLE h, void* b, DWORD cap, DWORD* got, void*) { int i = hi(h); if (readFail) return 0; int n = fs[i].n - pos[i]; if (n > (int)cap) n = (int)cap; memcpy(b, fs[i].d + pos[i], n); pos[i] += n; *got = n; return 1; }
+static int WriteFile(HANDLE h, const void* b, DWORD len, DWORD* w, void*) { int i = hi(h); if (writeFail) return 0; memcpy(fs[i].d, b, len); fs[i].n = len; *w = len; return 1; }
+static void CloseHandle(HANDLE) { --openN; }
+static void DeleteFileW(const wchar_t* p) { fs[id(p)].have = false; }
+static DWORD GetLastError() { return err; }
+static DWORD GetFileAttributesW(const wchar_t* p) { int i = id(p); if (fs[i].have) return FILE_ATTRIBUTE_NORMAL | attr[i]; err = ERROR_FILE_NOT_FOUND; return INVALID_FILE_ATTRIBUTES; }
+static void SetFileAttributesW(const wchar_t* p, DWORD a) { attr[id(p)] = a & FILE_ATTRIBUTE_READONLY; }
+static int MoveFileExW(const wchar_t* a, const wchar_t* b, int) { int x = id(a), y = id(b); if (moveFail || attr[y] || !fs[x].have) return 0; fs[y] = fs[x]; fs[x].have = false; return 1; }
+static int CopyFileW(const wchar_t*, const wchar_t*, int) { return 1; }
+static struct { wchar_t szTip[128]; } g_nid;
+typedef int (*ShellNotifyIconWFn)(DWORD, void*);
+static int fakeNotify(DWORD, void*) { ++notes; return 1; }
+static HMODULE LoadLibraryW(const wchar_t*) { return (HMODULE)1; }
+static void FreeLibrary(HMODULE) {}
+static void* Proc(HMODULE, const char*) { return (void*)&fakeNotify; }
+#include "gfx_extract.inc"
+static void put(int i, const char* s) { fs[i].have = true; fs[i].n = (int)strlen(s); memcpy(fs[i].d, s, fs[i].n); }
+static void test() {
+    // шаблонов нет: создаются из встроенных
+    put(0, "DEFMIN"); CHECK(ReadGfx() == 1 && fs[1].have && fs[2].have);
+    put(0, "DEFUSUAL"); CHECK(ReadGfx() == 2);
+    put(0, "other"); CHECK(ReadGfx() == 3);
+    // изменённый пользователем шаблон не перезаписывается и считается эталоном
+    put(1, "MYMIN"); put(0, "MYMIN"); CHECK(ReadGfx() == 1 && fs[1].n == 5);
+    put(0, "DEFMIN"); CHECK(ReadGfx() == 3);
+    put(0, "MYM"); CHECK(ReadGfx() == 3); put(0, "MYMIx"); CHECK(ReadGfx() == 3); put(0, "MYMINx"); CHECK(ReadGfx() == 3);
+    // длинные файлы с отличием во втором куске
+    char big[1500]; memset(big, 'a', sizeof big - 1); big[1499] = 0; put(1, big); put(0, big); CHECK(ReadGfx() == 1);
+    big[1000] = 'b'; put(0, big); CHECK(ReadGfx() == 3);
+    // подсказка и меню: изменение файла замечается, значок обновляется только при изменении
+    put(0, "DEFUSUAL"); SyncTip(); CHECK(g_gfxShown == 2 && notes == 1 && wcsstr(g_nid.szTip, L"обычная"));
+    SyncTip(); CHECK(notes == 1);
+    put(0, "zzz"); SyncTip(); CHECK(g_gfxShown == 3 && notes == 2 && wcsstr(g_nid.szTip, L"пользовательская"));
+    put(0, big); put(1, big); SyncTip(); CHECK(g_gfxShown == 1 && wcsstr(g_nid.szTip, L"минимальная"));
+    // занятый файл / сбой чтения: последнее достоверное состояние, а не «пользовательская»
+    fs[0].locked = true; CHECK(ReadGfx() == -1 && DetectGfx() == 1); fs[0].locked = false;
+    readFail = true; CHECK(ReadGfx() == -1 && DetectGfx() == 1); readFail = false;
+    fs[2].locked = true; put(0, "zzz"); CHECK(ReadGfx() == -1 && DetectGfx() == 1);
+    put(0, big); CHECK(ReadGfx() == 1);                          // совпал с читаемым шаблоном — этого достаточно
+    fs[2].locked = false; fs[1].locked = true; put(0, "DEFUSUAL"); CHECK(ReadGfx() == 2);
+    put(0, "zzz"); CHECK(ReadGfx() == -1); fs[1].locked = false;
+    // рабочего файла нет — старое состояние не показываем
+    fs[0].have = false; CHECK(ReadGfx() == 0 && DetectGfx() == 0);
+    SyncTip(); CHECK(wcsstr(g_nid.szTip, L"не читается"));
+    // сброс шаблонов: по отдельности, файл игры не трогается
+    put(0, "game"); put(1, "A"); put(2, "B");
+    CHECK(TemplateState(g_dir, true) == 0 && TemplateState(g_dir, false) == 0);
+    CHECK(ResetTemplate(g_dir, true) && TemplateState(g_dir, true) == 1 && fs[2].n == 1 && fs[0].n == 4 && !fs[3].have);
+    CHECK(ResetTemplate(g_dir, false) && TemplateState(g_dir, false) == 1 && !fs[4].have);
+    put(1, "DEFMINx"); CHECK(TemplateState(g_dir, true) == 0); put(1, "DEF"); CHECK(TemplateState(g_dir, true) == 0);
+    put(1, "DEFMIx"); CHECK(TemplateState(g_dir, true) == 0);
+    readFail = true; CHECK(TemplateState(g_dir, true) == -1); readFail = false;
+    attr[1] = FILE_ATTRIBUTE_READONLY; CHECK(ResetTemplate(g_dir, true) && attr[1] == FILE_ATTRIBUTE_READONLY); attr[1] = 0;
+    put(1, "A"); moveFail = true; CHECK(!ResetTemplate(g_dir, true) && fs[1].n == 1 && !fs[3].have); moveFail = false;
+    writeFail = true; CHECK(!ResetTemplate(g_dir, true) && fs[1].n == 1); writeFail = false;
+    put(3, "junk"); CHECK(ResetTemplate(g_dir, true) && TemplateState(g_dir, true) == 1);
+    CHECK(openN == 0);
+}
+}
+
 int main() {
+    gfx::test();
     int closed[200];
     // 1. «все пачки»: 10 аккаунтов, одновременно не больше 4, окно закрывается через 40 с после запуска
     reset(); memset(closed, 0, sizeof closed);
@@ -111,7 +221,7 @@ int main() {
     reset(); g_availMb = 9000; g_failIdx = 1; g_delay = 1;
     LaunchStart(idx, 4, false);
     for (int s = 0; s < 20 && g_lqOn; ++s) { g_now += 1000; LaunchStep(); }
-    CHECK(g_launchedN == 4 && g_running == 3 && !g_lqOn);
+    CHECK(g_launchedN == 4 && g_running == 3 && !g_lqOn); CHECK(g_trkCalls == 3);        // слежение только за запущенными успешно
     // 7. повторный запуск во время очереди отклоняется; пустая очередь и один аккаунт
     reset(); g_availMb = 9000;
     LaunchStart(idx, 3, false); int n0 = g_launchedN; LaunchStart(idx, 3, false); CHECK(g_launchedN == n0 && wcsstr(g_lastToast, L"уже идёт") != NULL);
@@ -142,6 +252,92 @@ int main() {
     // 10. очередь длиннее MAX_ACC обрезается
     reset(); g_availMb = 9000; int big[100]; for (int i = 0; i < 100; ++i) big[i] = i % 40;
     LaunchStart(big, 100, false); CHECK(g_lqN == MAX_ACC); LaunchStop(false);
+    // 11. «Минимум графики перед запуском»: один раз до первого окна, только если включено; обратно не возвращает
+    reset(); g_availMb = 9000; LaunchStart(idx, 3, false); CHECK(g_gfxCalls == 0); LaunchStop(false);       // выключено: не трогаем
+    reset(); g_availMb = 9000; g_minGfx = true; g_delay = 1;
+    LaunchStart(idx, 4, false); CHECK(g_gfxCalls == 1 && g_launchedN == 1 && wcsstr(g_lastToast, L"графику") == NULL);
+    for (int s = 0; s < 20 && g_lqOn; ++s) { g_now += 1000; LaunchStep(); }
+    CHECK(g_launchedN == 4 && g_gfxCalls == 1);                                       // на каждом окне не повторяется
+    reset(); g_availMb = 9000; g_minGfx = true; LaunchStart(idx, 3, false); LaunchStart(idx, 3, false); CHECK(g_gfxCalls == 1);   // отклонённый повторный запуск графику не трогает
+    LaunchStop(false); LaunchStart(idx, 0, false); CHECK(g_gfxCalls == 1);           // пустая очередь тоже
+    reset(); g_availMb = 9000; g_minGfx = true; g_gfxFail = true; LaunchStart(idx, 2, false);
+    CHECK(g_gfxCalls == 1 && g_launchedN == 1 && g_lqOn && wcsstr(g_lastToast, L"графику поставить не удалось") != NULL);   // отказ не мешает запуску
+    LaunchStop(false);
+    reset(); g_availMb = 9000; g_minGfx = true; LaunchOne(2); CHECK(g_gfxCalls == 1 && g_launchedN == 1);       // отдельный аккаунт
+    reset(); g_availMb = 9000; g_minGfx = true; g_perBatch = 3; LaunchBatch(0); CHECK(g_gfxCalls == 1);        // пачка
+    reset(); g_modelRam = true; g_freeTotal = 3200; g_minGfx = true; LaunchAll(); CHECK(g_gfxCalls == 1); LaunchStop(false);   // все пачки
+    // 12. продолжение: остановили из меню — остаток запомнен; «Продолжить» идёт с первого не запущенного, режим сохраняется
+    reset(); g_modelRam = true; g_freeTotal = 3200; g_delay = 5;
+    LaunchStart(idx, 10, true);
+    for (int s = 0; s < 100; ++s) { LaunchStep(); g_now += 1000; }
+    CHECK(g_launchedN == 4 && g_lqBlocked);
+    LaunchStop(true);
+    CHECK(!g_lqOn && !g_timer && g_rsN == 6 && g_rs[0] == 4 && g_rs[5] == 9 && g_rsLimit);
+    LaunchResume(); CHECK(g_lqOn && g_lqLimit && g_rsN == 0 && g_lqN == 6 && g_lqPos == 0);   // окон открыто 4 = лимит: первое ждёт
+    CHECK(g_launchedN == 4 && g_lqBlocked);
+    --g_running; g_now += 1000; LaunchStep(); CHECK(g_launchedN == 5 && g_launched[4] == 4);   // продолжили именно с 5-го аккаунта
+    for (int s = 0; s < 100; ++s) { if (s % 20 == 0) --g_running; LaunchStep(); g_now += 1000; }
+    CHECK(g_launchedN == 10 && g_launched[9] == 9 && !g_lqOn && g_rsN == 0);                  // дошла до конца, остатка нет
+    // остановка без «say» (список меняется) остаток не оставляет; без остатка «Продолжить» ничего не делает
+    reset(); g_availMb = 9000; LaunchStart(idx, 5, false); LaunchStop(false); CHECK(g_rsN == 0); LaunchResume(); CHECK(!g_lqOn && g_launchedN == 1);
+    LaunchStop(true); CHECK(g_rsN == 0);                                                      // очереди нет: нечего запоминать
+    reset(); g_availMb = 9000; g_delay = 1; LaunchStart(idx, 3, false); LaunchStop(true); CHECK(g_rsN == 2 && !g_rsLimit && g_rs[0] == 1);
+    LaunchStart(idx, 2, false); CHECK(g_rsN == 0);                                            // новая очередь заменяет остаток
+    LaunchStop(false);
+    reset(); g_availMb = 9000; LaunchStart(idx, 3, false); LaunchStop(true); CHECK(g_rsN == 2); LaunchStop(false); CHECK(g_rsN == 0);   // «Стоп» без say (список меняется) стирает остаток
+    reset(); g_availMb = 9000; LaunchStart(idx, 3, false); LaunchStop(true); LaunchResume();
+    int n1 = g_launchedN; LaunchResume(); CHECK(g_launchedN == n1);                           // во время запуска «Продолжить» не дублирует
+    LaunchStop(false);
+    // 13. «Запустить начиная с аккаунта»: список «все пачки» с позиции pos, с ограничением открытых окон
+    reset(); g_modelRam = true; g_freeTotal = 3200; g_perBatch = 4; g_delay = 5; g_acc[1].single = 1; g_acc[5].single = 1;   // 1 и 5 вне пачек
+    LaunchFrom(3); CHECK(g_lqOn && g_lqLimit && g_lqN == AccInBatches() - 3 && g_launched[0] == 4 && g_launchedN == 1);   // позиция 3 = запись 4 (1 пропущена)
+    LaunchStop(false);
+    reset(); g_availMb = 9000; g_acc[1].single = 1; LaunchFrom(0); CHECK(g_launchedN == 1 && g_launched[0] == 0 && g_lqN == AccInBatches()); LaunchStop(false);
+    reset(); g_availMb = 9000; LaunchFrom(-1); LaunchFrom(AccInBatches()); LaunchFrom(1000); CHECK(!g_lqOn && g_launchedN == 0);
+    reset(); g_availMb = 9000; LaunchFrom(AccInBatches() - 1); CHECK(g_lqN == 1 && g_launched[0] == AccInBatches() - 1); LaunchStop(false);
+    reset(); g_availMb = 9000; LaunchStart(idx, 3, false); LaunchFrom(2); CHECK(g_lqN == 3);                      // уже идёт: отклонено
+    LaunchStop(false);
+    // 14. история: начало запуска, остановки, продолжение, «начиная с»
+    reset(); g_availMb = 9000; g_perBatch = 3; CopyStr(g_acc[3].login, L"x3", LA_LOGIN_LEN); CopyStr(g_acc[5].login, L"x5", LA_LOGIN_LEN); LaunchBatch(1);
+    CHECK(g_hlN == 1 && g_hlType[0] == HE_QUEUE && g_hlSub[0] == 1 && g_hlBatch[0] == 2 && g_hlCnt[0] == 3 && wcscmp(g_hlLogin[0], L"x3") == 0);   // пачка 2 (с номера 1): 3 окна
+    LaunchStop(true); CHECK(g_hlN == 2 && g_hlType[1] == HE_CANCEL && g_hlSub[1] == 1 && g_hlCnt[1] == 2);                                    // остановка из меню: осталось 2
+    LaunchResume(); CHECK(g_hlN == 3 && g_hlType[2] == HE_QUEUE && g_hlSub[2] == 4 && g_hlBatch[2] == 0 && g_hlCnt[2] == 2);
+    LaunchStop(false); CHECK(g_hlN == 4 && g_hlType[3] == HE_CANCEL && g_hlSub[3] == 4 && g_hlCnt[3] == 1);                                    // прервано правкой списка
+    reset(); g_availMb = 9000; LaunchOne(2); CHECK(g_hlN == 0);                                                                                // один аккаунт: события очереди нет (окно пишет LaunchBat)
+    reset(); g_modelRam = true; g_freeTotal = 3200; LaunchAll();
+    CHECK(g_hlN == 1 && g_hlSub[0] == 2 && g_hlBatch[0] == 0 && g_hlCnt[0] == 40);
+    g_hcSub = 2; LaunchStop(true); CHECK(g_hlN == 2 && g_hlType[1] == HE_CANCEL && g_hlSub[1] == 2 && g_hlCnt[1] == 39 && g_hcSub == 0);        // пауза
+    LaunchResume(); LaunchStop(true); CHECK(g_hlSub[g_hlN - 1] == 1 && g_hcSub == 0);                                                         // причина не «залипает»
+    LaunchStop(false); CHECK(g_hlN == 4);                                                                                                      // очереди нет: событий нет
+    reset(); g_availMb = 9000; g_hcSub = 3; LaunchStop(false); CHECK(g_hlN == 0 && g_hcSub == 0);                                              // очереди не было: причина сброшена, события нет
+    reset(); g_availMb = 9000; g_perBatch = 4; LaunchFrom(2); CHECK(g_hlN == 1 && g_hlSub[0] == 3 && g_hlCnt[0] == AccInBatches() - 2); LaunchStop(false);
+    reset(); g_availMb = 9000; LaunchStart(idx, 3, false, 1, 1); int hn = g_hlN; LaunchStart(idx, 3, false, 1, 1); CHECK(g_hlN == hn); LaunchStop(false);   // отклонённый повторный запуск не пишется
+    reset(); g_availMb = 9000; LaunchStart(idx, 0, false, 1, 1); CHECK(g_hlN == 0);                                                              // пустая очередь
+    reset(); g_availMb = 9000; LaunchStart(idx, 2, false); CHECK(g_hlN == 0); LaunchStop(false);                                                  // без вида запуска события нет
+    // 15. всплывашки с именами
+    auto eq = [](const wchar_t* x) { return wcscmp(g_lastToast, x) == 0; };
+    auto names = [&](int cnt) { for (int i = 0; i < cnt; ++i) { wchar_t l[16]; swprintf(l, 16, L"log%02d", i); CopyStr(g_acc[i].login, l, LA_LOGIN_LEN); } CopyStr(g_acc[0].nick, L"A&B", LA_NICK_LEN); CopyStr(g_acc[1].nick, L"Петя", LA_NICK_LEN); g_nameMode = 0; };
+    reset(); names(40); g_availMb = 9000; g_perBatch = 3; g_delay = 5; LaunchBatch(0);
+    CHECK(g_toasts == 1 && g_lastMs == 5000 && eq(L"Пачка 1 — окон: 3\nA&B, Петя, log02\nИнтервал 5 с\nСейчас: A&B"));
+    g_now += 5000; LaunchStep(); CHECK(g_toasts == 2 && g_lastMs == 2500 && eq(L"Запущено 2 из 3: Петя"));
+    g_failIdx = 2; g_now += 5000; LaunchStep(); CHECK(eq(L"Не удалось запустить 3 из 3: log02 (см. pw_tool.log)"));
+    reset(); names(40); g_availMb = 9000; CopyStr(g_bname[0], L"Основа", LA_NAME_LEN); g_failIdx = 0; g_perBatch = 2; LaunchBatch(0);
+    CHECK(wcsstr(g_lastToast, L"Основа — окон: 2\n") && wcsstr(g_lastToast, L"\nНе удалось запустить: A&B (см. pw_tool.log)")); g_bname[0][0] = 0; LaunchStop(false);
+    reset(); names(40); g_availMb = 9000; g_perBatch = 4; g_running = 5; LaunchAll();
+    CHECK(g_toasts == 1 && wcsstr(g_lastToast, L"Умный запуск — окон: 40\n") && wcsstr(g_lastToast, L"…и ещё ") && wcsstr(g_lastToast, L"открыто не больше 4\nЖдёт запуска: A&B — закройте"));
+    { int lines = 0; for (const wchar_t* p = g_lastToast; *p; ++p) if (*p == L'\n') ++lines; CHECK(lines == 6); }
+    LaunchStop(false);
+    reset(); names(40); g_availMb = 9000; LaunchOne(1); CHECK(eq(L"Запуск: Петя"));
+    reset(); names(40); g_availMb = 9000; g_failIdx = 1; LaunchOne(1); CHECK(eq(L"Не удалось запустить: Петя (см. pw_tool.log)"));
+    reset(); names(40); g_availMb = 10; g_running = 1; LaunchOne(1); CHECK(eq(L"Ждёт запуска: Петя — не хватает свободной ОЗУ")); LaunchStop(false);
+    reset(); names(40); g_availMb = 9000; LaunchFrom(1); CHECK(wcsstr(g_lastToast, L"Запуск с аккаунта — окон: 39")); LaunchStop(true); LaunchResume(); CHECK(wcsstr(g_lastToast, L"Продолжение запуска — окон: 38")); LaunchStop(false);
+    { names(40); wchar_t o[600]; int ix[10] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }; g_nameMode = 1;
+      ToastNames(o, 600, ix, 2, 12, 4); CHECK(wcscmp(o, L"log02, log03") == 0);
+      ToastNames(o, 600, ix, 3, 12, 4); CHECK(wcscmp(o, L"log02, log03,\nlog04") == 0);
+      ToastNames(o, 600, ix, 10, 24, 2); CHECK(wcscmp(o, L"log02, log03, log04,\nlog05, log06, …и ещё 5") == 0);
+      ToastNames(o, 600, ix, 4, 12, 2); CHECK(wcscmp(o, L"log02, log03,\nlog04, …и ещё 1") == 0 || wcscmp(o, L"log02, log03,\nlog04, log05") == 0);
+      int bad[3] = { -1, 99, 2 }; ToastNames(o, 600, bad, 3, 40, 4); CHECK(wcscmp(o, L"log02") == 0);
+      g_nameMode = 0; }
     printf("checks=%d fails=%d\n", checks, fails);
     return fails ? 1 : 0;
 }
