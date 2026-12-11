@@ -50,7 +50,7 @@ static int fails = 0, checks = 0;
 static void reset() {
     g_accN = 0; memset(g_acc, 0, sizeof g_acc); g_perBatch = 4; g_delay = 5; g_clientMb = 300;
     g_lqOn = false; g_timer = false; g_toasts = 0; g_launchedN = 0; g_running = 0; g_modelRam = false; g_availMb = 4000; g_failIdx = -1; g_lastToast[0] = 0;
-    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0; g_launchMode = 0; g_maxOpen = 0; g_lqHold = false; g_lqHaveLast = false; memset(g_lqTag, 0, sizeof g_lqTag);
+    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0;
     for (int i = 0; i < 40; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[g_accN].login, L"u", LA_LOGIN_LEN); CopyStr(g_acc[g_accN].file, f, LA_FILE_LEN); ++g_accN; }
 }
 // прогон: каждую секунду таймер вызывает LaunchStep; окно закрывается через hold с после запуска; возвращает макс. число открытых
@@ -338,113 +338,6 @@ int main() {
       ToastNames(o, 600, ix, 4, 12, 2); CHECK(wcscmp(o, L"log02, log03,\nlog04, …и ещё 1") == 0 || wcscmp(o, L"log02, log03,\nlog04, log05") == 0);
       int bad[3] = { -1, 99, 2 }; ToastNames(o, 600, bad, 3, 40, 4); CHECK(wcscmp(o, L"log02") == 0);
       g_nameMode = 0; }
-
-    // 16. режимы запуска, лимит окон, очередь (правка, пауза, интервал)
-    // MaxOpen: 0 — как размер пачки; задан — свой, в границах
-    reset(); g_perBatch = 6; CHECK(MaxOpen() == 6); g_maxOpen = 3; CHECK(MaxOpen() == 3); g_maxOpen = 99; CHECK(MaxOpen() == MAX_BATCH_N); g_perBatch = 0; g_maxOpen = 0; CHECK(MaxOpen() == 1);
-    // лимит умного запуска теперь свой: пачка 5, лимит 2
-    reset(); g_modelRam = true; g_freeTotal = 3200; g_perBatch = 5; g_maxOpen = 2; g_delay = 1;
-    LaunchStart(idx, 6, true, 2);
-    for (int sx = 0; sx < 60; ++sx) { LaunchStep(); g_now += 1000; }
-    CHECK(g_launchedN == 2 && g_running == 2 && g_lqBlocked); LaunchStop(false);
-    // ручной режим: отдельный запуск и пачка стартуют сразу, без ограничения окон; повторный запуск во время очереди отклоняется
-    reset(); g_availMb = 9000; g_maxOpen = 1; g_perBatch = 3; g_running = 4;
-    LaunchOne(2); CHECK(g_launchedN == 1 && !g_lqLimit);
-    reset(); g_availMb = 9000; g_perBatch = 3; LaunchBatch(0); LaunchOne(7); CHECK(g_lqN == 3 && wcsstr(g_lastToast, L"уже идёт") != NULL); LaunchStop(false);
-    // очередь: одиночный запуск соблюдает лимит; следующий встаёт в конец
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 2; g_delay = 1;
-    LaunchOne(5); CHECK(g_lqLimit && g_launchedN == 1 && g_lq[0] == 5);
-    LaunchOne(6); CHECK(g_launchedN == 1 && g_lqN - g_lqPos == 0 + (g_lqOn ? g_lqN - g_lqPos : 0));
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 2; g_delay = 1; g_running = 2;    // уже 2 открыто = лимит
-    LaunchOne(5); CHECK(g_lqOn && g_lqBlocked && g_launchedN == 0 && g_lqLimit);
-    LaunchOne(6); CHECK(g_lqN == 2 && g_lq[1] == 6 && wcsstr(g_lastToast, L"Впереди в очереди окон: 1") != NULL);
-    LaunchOne(6); CHECK(g_lqN == 2 && wcsstr(g_lastToast, L"уже стоит") != NULL);          // дубль не добавляется
-    int pk[3] = { 7, 8, 9 }; LaunchStart(pk, 3, false, 1, 3);
-    CHECK(g_lqN == 5 && g_lqTag[2] == 3 && g_lqTag[4] == 3 && g_lqTag[0] == 0 && wcsstr(g_lastToast, L"Пачка 3 (окон: 3)") != NULL);
-    LaunchStart(pk, 3, false, 1, 3); CHECK(g_lqN == 5 && wcsstr(g_lastToast, L"уже стоят") != NULL);
-    int st[MAX_ACC], ln[MAX_ACC];
-    CHECK(QRuns(st, ln) == 3 && ln[0] == 1 && ln[1] == 1 && ln[2] == 3 && st[2] == 2);       // пачка — одна запись
-    // порядок запуска: освободилось место — стартует первый из очереди
-    g_running = 1; g_now += 1000; LaunchStep(); CHECK(g_launchedN == 1 && g_launched[0] == 5 && !g_lqBlocked);
-    g_now += 1000; LaunchStep(); CHECK(g_launchedN == 1);                                 // открыто 2 = лимит: ждёт
-    g_running = 0; g_now += 1000; LaunchStep(); CHECK(g_launchedN == 2 && g_launched[1] == 6);
-    LaunchStop(false); CHECK(!g_lqOn && !g_lqHold);
-    // правка: переставить, разделить, убрать
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 1; g_running = 1;
-    LaunchOne(1); LaunchOne(2); int pq[2] = { 10, 11 }; LaunchStart(pq, 2, false, 1, 2); LaunchOne(3);   // [1][2][П2:10,11][3]
-    CHECK(QRuns(st, ln) == 4);
-    CHECK(QMoveRun(2, -1) && g_lq[1] == 10 && g_lq[2] == 11 && g_lq[3] == 2 && g_lqTag[1] == 2 && g_lqTag[3] == 0);   // пачка вверх целиком
-    CHECK(QMoveRun(1, 1) && g_lq[1] == 2 && g_lq[2] == 10 && g_lq[3] == 11);                   // и назад
-    CHECK(!QMoveRun(0, -1) && !QMoveRun(3, 1) && !QMoveRun(9, 1) && !QMoveRun(1, 2) && !QMoveRun(-1, 1));
-    CHECK(!QSplitRun(0) && QSplitRun(2) && QRuns(st, ln) == 5 && g_lqTag[2] == 0 && g_lqTag[3] == 0);   // пачка разделена: окна по одному
-    CHECK(QMoveRun(3, -1) && g_lq[2] == 11 && g_lq[3] == 10);
-    CHECK(QDelRun(2) == 1 && g_lqN == 4 && g_lq[2] == 10 && g_lq[3] == 3 && QDelRun(9) == 0 && QDelRun(-1) == 0);
-    int pr[2] = { 20, 21 }; LaunchStart(pr, 2, false, 1, 2); CHECK(QRuns(st, ln) == 5 && QDelRun(4) == 2 && g_lqN == 4);   // убрана пачка целиком (2 окна)
-    LaunchStop(false);
-    // пауза: таймера нет, окна не стартуют; добавление во время паузы работает; продолжение
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 5; g_delay = 1; g_running = 0;
-    LaunchOne(1); LaunchOne(2); LaunchOne(3);
-    CHECK(g_launchedN == 1);
-    LaunchHold(true); CHECK(g_lqHold && !g_timer && g_lqOn);
-    for (int sx = 0; sx < 10; ++sx) { g_now += 1000; LaunchStep(); } CHECK(g_launchedN == 1);
-    LaunchOne(4); CHECK(g_lqN == 3 && g_lq[2] == 4 && wcsstr(g_lastToast, L"на паузе") != NULL);
-    LaunchHold(true); CHECK(g_lqHold);
-    LaunchHold(false); CHECK(!g_lqHold && g_timer && g_launchedN == 2);
-    LaunchHold(false); CHECK(g_launchedN == 2);
-    LaunchStop(true); CHECK(!g_lqHold && !g_timer);
-    LaunchHold(true); CHECK(!g_lqHold);                                                     // очереди нет — паузить нечего
-    // интервал соблюдается и между очередями: после прошлого запуска < delay секунд — ждём остаток
-    reset(); g_launchMode = 1; g_availMb = 9000; g_delay = 10; g_maxOpen = 5;
-    LaunchOne(1); CHECK(g_launchedN == 1 && !g_lqOn);
-    g_now += 3000; LaunchOne(2); CHECK(g_lqOn && g_launchedN == 1);                         // прошло 3 с из 10
-    g_now += 6000; LaunchStep(); CHECK(g_launchedN == 1);
-    g_now += 1000; LaunchStep(); CHECK(g_launchedN == 2 && !g_lqOn);
-    g_now += 20000; LaunchOne(3); CHECK(g_launchedN == 3);                                  // прошло больше интервала: сразу
-    LaunchStop(false);
-    // ручной режим интервал между отдельными запусками не навязывает
-    reset(); g_availMb = 9000; g_delay = 10; LaunchOne(1); g_now += 1000; LaunchOne(2); CHECK(g_launchedN == 2);
-    // место в массиве: уже запущенные вытесняются при добавлении, очередь не переполняется
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 32; g_delay = 1; g_running = 0;
-    for (int i = 40; i < 64; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[i].login, L"u", LA_LOGIN_LEN); CopyStr(g_acc[i].file, f, LA_FILE_LEN); }
-    g_accN = 64;
-    int all64[64]; for (int i = 0; i < 64; ++i) all64[i] = i;
-    LaunchStart(all64, 64, false, 2); for (int sx = 0; sx < 5; ++sx) { g_now += 1000; LaunchStep(); }
-    CHECK(g_lqPos == 6 && g_lqN == 64);
-    int again[3] = { 0, 1, 2 }; LaunchStart(again, 3, false);                                   // они уже запущены и в очереди не стоят
-    CHECK(g_lqPos == 0 && g_lqN == 61 && g_lq[0] == 6 && g_lq[57] == 63 && g_lq[58] == 0 && g_lq[60] == 2);
-    LaunchStart(again, 3, false); CHECK(g_lqN == 61); LaunchStop(false);
-    // повторный запуск уже идущего: пустой список и неверные номера
-    reset(); g_launchMode = 1; g_availMb = 9000; g_running = 3; g_maxOpen = 1; LaunchOne(1); int bad[2] = { -1, 99 }; LaunchStart(bad, 2, false); CHECK(g_lqN == 1 && wcsstr(g_lastToast, L"уже стоят") != NULL); LaunchStop(false);
-
-    // добавки: границы и свойства правки очереди
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 5; g_delay = 1; g_running = 0;       // впереди считаются только не запущенные
-    int tri[3] = { 1, 2, 3 }; LaunchStart(tri, 3, false); CHECK(g_launchedN == 1 && g_lqPos == 1);
-    LaunchOne(9); CHECK(wcsstr(g_lastToast, L"Впереди в очереди окон: 2") != NULL);
-    CHECK(QRuns(st, ln) == 3 && st[0] == 1);                                                  // записи считаются с первого не запущенного
-    g_hlN = 0; int pk2[2] = { 12, 13 }; LaunchStart(pk2, 2, false, 1, 4);
-    CHECK(g_hlN == 1 && g_hlType[0] == HE_QUEUE && g_hlBatch[0] == 4 && g_hlCnt[0] == 2 && g_lqTag[g_lqN - 1] == 4);   // добавление пачки пишется в историю
-    int mix[2] = { 12, 14 }; LaunchStart(mix, 2, false, 1, 5); CHECK(wcsstr(g_lastToast, L"часть") != NULL && g_lqN == 7);     // 12 уже стоит
-    CHECK(!QMoveRun(QRuns(st, ln), -1));                                                      // записи за концом списка нет
-    CHECK(QDelRun(0) == 1 && g_lq[g_lqPos] == 3 && QRuns(st, ln) == 4 && g_lqTag[g_lqN - 1] == 5 && g_lqTag[g_lqN - 2] == 4);
-    LaunchHold(true); LaunchStop(false); CHECK(!g_lqHold && !g_lqOn);                           // остановка снимает паузу
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 5; g_running = 6; g_delay = 1;    // пачка в очереди сохраняет метку, пустая очередь останавливается
-    g_perBatch = 3; LaunchBatch(1); CHECK(g_lqOn && g_lqTag[0] == 2 && g_lqTag[2] == 2 && QRuns(st, ln) == 1);
-    CHECK(QDelRun(0) == 3 && g_lqOn); g_now += 1000; LaunchStep(); CHECK(!g_lqOn && !g_timer);
-    reset(); g_availMb = 9000; g_running = 6; g_maxOpen = 2; g_delay = 1;                       // очередь, начатая вручную, получает лимит при добавлении в режиме «очередь»
-    LaunchStart(idx, 3, false); CHECK(g_lqOn && !g_lqLimit);                                    // ручной режим, лимита нет
-    g_launchMode = 1; LaunchOne(20); CHECK(g_lqLimit);
-    LaunchStop(false);
-    // сдвиг очереди при нехватке места сохраняет метки пачек
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 32; g_delay = 1; g_running = 0; g_perBatch = 64;
-    for (int i = 40; i < 64; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[i].login, L"u", LA_LOGIN_LEN); CopyStr(g_acc[i].file, f, LA_FILE_LEN); }
-    g_accN = 64; LaunchBatch(0); CHECK(g_lqN == 64 && g_lqTag[63] == 1);
-    for (int sx = 0; sx < 4; ++sx) { g_now += 1000; LaunchStep(); }
-    g_lqTag[30] = 7; const int pos0 = g_lqPos;
-    int again2[2] = { 0, 1 }; LaunchStart(again2, 2, false);
-    CHECK(g_lqPos == 0 && g_lqN == 61 && g_lqTag[30 - pos0] == 7 && g_lqTag[0] == 1 && g_lqTag[58] == 1 && g_lqTag[59] == 0 && g_lq[59] == 0 && g_lq[60] == 1); LaunchStop(false);
-    // удаление записи сдвигает метки следующих
-    reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 1; g_running = 1;
-    LaunchOne(1); LaunchStart(pq, 2, false, 1, 2); CHECK(g_lqN == 3 && QDelRun(0) == 1 && g_lq[0] == 10 && g_lqTag[0] == 2 && g_lqTag[1] == 2); LaunchStop(false);
     printf("checks=%d fails=%d\n", checks, fails);
     return fails ? 1 : 0;
 }

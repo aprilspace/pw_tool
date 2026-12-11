@@ -619,8 +619,77 @@ static void test_nick() {
     AccDel(0); CHECK(g_accN == 2 && g_acc[0].nick[0] == 0 && g_acc[1].nick[0] == 0);
 }
 
+static void test_locks() {
+    // маска и имена
+    CHECK(LockMask(0) == 0 && LockMask(63) == 63 && LockMask(21) == 21 && LockMask(64) == 0 && LockMask(-1) == 0);
+    wchar_t nm[200];
+    LockNames(nm, 200, 0); CHECK(nm[0] == 0);
+    LockNames(nm, 200, LK_N); CHECK(eqw(nm, L"Аккаунтов в пачке"));
+    LockNames(nm, 200, LK_DELAY | LK_RESERVE); CHECK(eqw(nm, L"Интервал, Резерв ОЗУ"));
+    LockNames(nm, 200, LK_ALL); CHECK(eqw(nm, L"Аккаунтов в пачке, Интервал, Время загрузки, Нагрузка окна, Память окна, Резерв ОЗУ"));
+    LockNames(nm, 8, LK_ALL); CHECK(lstrlenW(nm) <= 7);
+    CHECK(eqw(LockName(2), L"Время загрузки") && eqw(LockName(5), L"Резерв ОЗУ") && eqw(LockName(6), L"") && eqw(LockName(-1), L""));
+    // авторасчёт с замками
+    Plan p; p.n = 4; p.cap = 3; p.delay = 15; p.fit = 17; p.cpuPct = 400; p.ramMb = 5000;
+    int n, d;
+    PlanApplyLocks(p, 0, 9, 99, 45, &n, &d); CHECK(n == 4 && d == 15);
+    PlanApplyLocks(p, LK_N, 9, 99, 45, &n, &d); CHECK(n == 9 && d == 15);                 // пачка 9 > cap 3: интервал = T / cap
+    PlanApplyLocks(p, LK_N, 2, 99, 45, &n, &d); CHECK(n == 2 && d == MIN_DELAY_S);        // пачка не больше cap: интервал минимальный
+    PlanApplyLocks(p, LK_N, 3, 99, 45, &n, &d); CHECK(n == 3 && d == MIN_DELAY_S);
+    PlanApplyLocks(p, LK_N, 4, 99, 45, &n, &d); CHECK(n == 4 && d == 15);
+    PlanApplyLocks(p, LK_DELAY, 9, 99, 45, &n, &d); CHECK(n == 4 && d == 99);
+    PlanApplyLocks(p, LK_N | LK_DELAY, 9, 99, 45, &n, &d); CHECK(n == 9 && d == 99);
+    PlanApplyLocks(p, LK_LOAD | LK_DEMAND | LK_MEM | LK_RESERVE, 9, 99, 45, &n, &d); CHECK(n == 4 && d == 15);   // замки замера расчёт не трогают
+    for (unsigned lk = 0; lk <= LK_ALL; ++lk) for (int cn = 1; cn <= 12; cn += 3) for (int T = 1; T <= 600; T += 149) {
+        PlanApplyLocks(p, lk, cn, 77, T, &n, &d);
+        if (lk & LK_N) CHECK(n == cn); else CHECK(n == p.n);
+        if (lk & LK_DELAY) CHECK(d == 77); else CHECK(d >= MIN_DELAY_S && d <= MAX_DELAY_S);
+    }
+    // запись замера
+    CHECK(MeasWriteMask(0, 45, 100, 300, 4506) == (LK_LOAD | LK_DEMAND | LK_MEM | LK_RESERVE));
+    CHECK(MeasWriteMask(LK_LOAD, 45, 100, 300, 4506) == (LK_DEMAND | LK_MEM | LK_RESERVE));
+    CHECK(MeasWriteMask(LK_DEMAND | LK_MEM, 45, 100, 300, 4506) == (LK_LOAD | LK_RESERVE));
+    CHECK(MeasWriteMask(LK_RESERVE, 45, 100, 300, 4506) == (LK_LOAD | LK_DEMAND | LK_MEM));
+    CHECK(MeasWriteMask(LK_ALL, 45, 100, 300, 4506) == 0);
+    CHECK(MeasWriteMask(0, 0, -1, 0, -1) == 0);                                            // ничего не замерено — ничего не пишем
+    CHECK(MeasWriteMask(0, 45, 0, 300, 0) == (LK_LOAD | LK_DEMAND | LK_MEM | LK_RESERVE)); // 0% нагрузки и 0 резерва — допустимые значения
+    CHECK(MeasWriteMask(0, 1, -1, 1, -1) == (LK_LOAD | LK_MEM));
+    CHECK(MeasWriteMask(LK_N | LK_DELAY, 45, 100, 300, 100) == (LK_LOAD | LK_DEMAND | LK_MEM | LK_RESERVE));   // замки пачки и интервала замер не касаются
+    // замок аккаунта: ini и поиск батников
+    reset();
+    addAcc(L"vasya", L"a.bat"); addAcc(L"petya", L"b.bat"); addAcc(L"kolya", L"c.bat");
+    CopyStr(g_acc[0].nick, L"Вася", LA_NICK_LEN); CopyStr(g_acc[1].nick, L"Петя", LA_NICK_LEN);
+    g_acc[0].lock = 1;
+    wchar_t v[LA_LBL]; Acc a;
+    CHECK(AccToValue(g_acc[0], v, LA_LBL) && eqw(v, L"0|vasya|a.bat|Вася|1"));
+    CHECK(ParseAccValue(v, a) && a.lock == 1 && eqw(a.login, L"vasya") && eqw(a.file, L"a.bat") && eqw(a.nick, L"Вася"));
+    CHECK(AccToValue(g_acc[1], v, LA_LBL) && eqw(v, L"0|petya|b.bat|Петя") && ParseAccValue(v, a) && a.lock == 0);
+    g_acc[2].lock = 1; CHECK(AccToValue(g_acc[2], v, LA_LBL) && eqw(v, L"0|kolya|c.bat||1"));     // замок без ника
+    CHECK(ParseAccValue(v, a) && a.lock == 1 && a.nick[0] == 0 && eqw(a.login, L"kolya"));
+    CHECK(ParseAccValue(L"1|a|x.bat|Ник|0", a) && a.lock == 0 && eqw(a.nick, L"Ник"));
+    CHECK(ParseAccValue(L"1|a|x.bat|Ник|2", a) && a.lock == 0);
+    CHECK(ParseAccValue(L"1|a|x.bat|Ник|", a) && a.lock == 0);
+    CHECK(ParseAccValue(L"0|a|x.bat|0123456789012345678901234567890123456789|1", a) && a.lock == 1 && lstrlenW(a.nick) == LA_NICK_LEN - 1);   // длинный ник: замок всё равно читается
+    CHECK(ParseAccValue(L"0|a|x.bat", a) && a.lock == 0);                                  // старый формат; замок прежней записи не «залипает»
+    a.lock = 1; CHECK(ParseAccValue(L"0|a|x.bat|Ник", a) && a.lock == 0);
+    g_acc[0].lock = 1; CHECK(!AccToValue(g_acc[0], v, 20));                               // не поместилось
+    g_acc[2].lock = 0;
+    // поиск батников: у закрытого замком логин и ник не меняются, у остальных меняются
+    g_scanN = 0; ScanAdd(L"a.bat", L"NEWV", L"НовыйВ"); ScanAdd(L"b.bat", L"NEWP", L"НовыйП"); ScanAdd(L"c.bat", L"NEWK", L"");
+    CHECK(MergeScan(false) == 0);
+    CHECK(eqw(g_acc[0].login, L"vasya") && eqw(g_acc[0].nick, L"Вася") && g_acc[0].lock == 1);
+    CHECK(eqw(g_acc[1].login, L"NEWP") && eqw(g_acc[1].nick, L"НовыйП"));
+    CHECK(eqw(g_acc[2].login, L"NEWK") && g_acc[2].nick[0] == 0);
+    g_scanN = 0; ScanAdd(L"z.bat", L"zz", L"З"); CHECK(MergeScan(false) == 1 && g_acc[3].lock == 0);   // новый аккаунт без замка
+    // замок едет вместе с аккаунтом
+    CHECK(AccMove(0, 1) && g_acc[1].lock == 1 && eqw(g_acc[1].login, L"vasya") && g_acc[0].lock == 0);
+    AccDel(0); CHECK(g_acc[0].lock == 1 && eqw(g_acc[0].login, L"vasya"));
+    // удаление из папки (prune) убирает и закрытый замком аккаунт
+    g_scanN = 0; ScanAdd(L"c.bat", L"q"); CHECK(MergeScan(true) == 0 && g_accN == 1 && eqw(g_acc[0].file, L"c.bat"));
+}
+
 int main() {
-    test_parse(); test_names(); test_nick(); test_batches(); test_edit(); test_scan_merge(); test_ini(); test_three_state(); test_plan(); test_fit(); test_marks();
+    test_parse(); test_names(); test_nick(); test_batches(); test_edit(); test_scan_merge(); test_ini(); test_three_state(); test_plan(); test_fit(); test_marks(); test_locks();
     printf("checks=%d fails=%d\n", checks, fails);
     return fails ? 1 : 0;
 }
