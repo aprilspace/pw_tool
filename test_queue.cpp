@@ -36,6 +36,9 @@ static void RearmHook() {}
 static int g_gfxCalls; static bool g_gfxFail;
 static bool SetMinGraphics() { ++g_gfxCalls; return !g_gfxFail; }
 static int g_trkCalls; static void TrkLaunched(int) { ++g_trkCalls; }
+static bool g_dupAt[MAX_ACC]; static int g_dupReads, g_pendCalls;
+static bool DupSkip(int i) { ++g_dupReads; return i >= 0 && i < MAX_ACC && g_dupAt[i]; }
+static void DupLaunched(int) { ++g_pendCalls; }
 // история: заглушка записывает события (тип, подтип, пачка, число, логин)
 static int g_hlN, g_hlType[300], g_hlSub[300], g_hlBatch[300], g_hlCnt[300]; static wchar_t g_hlLogin[300][32];
 static void HistLog(int type, int sub, int batch, int cnt, const wchar_t* login, const wchar_t*) {
@@ -50,7 +53,7 @@ static int fails = 0, checks = 0;
 static void reset() {
     g_accN = 0; memset(g_acc, 0, sizeof g_acc); g_perBatch = 4; g_delay = 5; g_clientMb = 300;
     g_lqOn = false; g_timer = false; g_toasts = 0; g_launchedN = 0; g_running = 0; g_modelRam = false; g_availMb = 4000; g_failIdx = -1; g_lastToast[0] = 0;
-    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0; g_launchMode = 0; g_maxOpen = 0; g_lqHold = false; g_lqHaveLast = false; memset(g_lqTag, 0, sizeof g_lqTag);
+    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0; g_launchMode = 0; g_maxOpen = 0; g_lqHold = false; g_lqHaveLast = false; memset(g_dupAt, 0, sizeof g_dupAt); g_dupReads = g_pendCalls = 0; g_noDup = true; g_nameMode = 0; memset(g_lqTag, 0, sizeof g_lqTag);
     for (int i = 0; i < 40; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[g_accN].login, L"u", LA_LOGIN_LEN); CopyStr(g_acc[g_accN].file, f, LA_FILE_LEN); ++g_accN; }
 }
 // прогон: каждую секунду таймер вызывает LaunchStep; окно закрывается через hold с после запуска; возвращает макс. число открытых
@@ -171,8 +174,116 @@ static void test() {
 }
 }
 
+// ---- защита от повторного запуска: настоящий код DUP + SEEN из main.cpp на поддельных батниках и процессах ----
+namespace dupt {
+typedef void* HANDLE;
+#define CP_ACP 0
+#define CP_OEMCP 1
+#define STILL_ACTIVE 259
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#define TIMER_TRK 7
+static const unsigned LA_BUF = 8192;
+static char g_sbuf[8192];
+static wchar_t g_dir[MAX_PATH];
+static const char* bats[8];                       // содержимое батника записи i ("aNN.bat"); NULL — файла нет
+struct Pr { const wchar_t* login; DWORD exit; bool noOpen; };
+static Pr pr[8]; static int prN; static int openH, cur, logins;
+static DWORD now = 1000;
+static DWORD GetTickCount() { return now; }
+static bool EqNoCase(const wchar_t* a, const wchar_t* b) { return CmpNoCase(a, b) == 0; }
+static bool MakePath(wchar_t* o, const wchar_t*, const wchar_t* n) { CopyStr(o, n, MAX_PATH); return true; }
+static HANDLE CreateFileW(const wchar_t* p, int, int, void*, int, int, void*) {
+    const int i = (p[1] - L'0') * 10 + (p[2] - L'0');
+    if (i < 0 || i >= 8 || !bats[i]) return INVALID_HANDLE_VALUE;
+    cur = i; ++openH; return (HANDLE)1;
+}
+static int ReadFile(HANDLE, void* b, unsigned cap, DWORD* got, void*) { unsigned n = (unsigned)strlen(bats[cur]); if (n > cap) n = cap; memcpy(b, bats[cur], n); *got = n; return 1; }
+static void CloseHandle(HANDLE) { --openH; }
+static int MultiByteToWideChar(int cp, int, const char* s, int, wchar_t* out, int cap) {
+    int i = 0;
+    for (; s[i] && i < cap - 1; ++i) out[i] = cp == CP_OEMCP ? Cp866ToW((unsigned char)s[i]) : Cp1251ToW((unsigned char)s[i]);
+    out[i] = 0; return i + 1;
+}
+static int FindTargets(DWORD* o) { for (int i = 0; i < prN; ++i) o[i] = (DWORD)i + 1; return prN; }
+static HANDLE OpenProcess(int, int, DWORD pid) { if (pr[pid - 1].noOpen) return NULL; ++openH; return (HANDLE)(long long)pid; }
+static int GetExitCodeProcess(HANDLE h, DWORD* c) { *c = pr[(int)(long long)h - 1].exit; return 1; }
+static void TrkLogin(DWORD pid, wchar_t* out) { ++logins; CopyStr(out, pr[pid - 1].login, LA_LOGIN_LEN); }
+struct Trk { wchar_t file[LA_FILE_LEN]; wchar_t login[LA_LOGIN_LEN]; DWORD t; unsigned char st; };
+static Trk g_trk[MAX_ACC]; static int g_trkN; static DWORD g_refT; static bool g_refOk, g_refFresh;
+#include "seen_extract.inc"
+#include "dup_extract.inc"
+#define BAT(u) "@echo off\nstart ElementClient.exe startbypatcher user:" u " pwd:p role:Nick\n"
+static void rs() {
+    g_accN = 0; memset(g_acc, 0, sizeof g_acc); memset(bats, 0, sizeof bats); memset(pr, 0, sizeof pr); prN = 0; g_trkN = 0; g_noDup = true; PendClear(); now = 1000; logins = 0;
+    for (int i = 0; i < 4; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[i].login, L"old", LA_LOGIN_LEN); CopyStr(g_acc[i].file, f, LA_FILE_LEN); CopyStr(g_acc[i].nick, L"Nick", LA_NICK_LEN); ++g_accN; }
+    bats[0] = BAT("anna"); bats[1] = BAT("boris"); bats[2] = BAT("Anna"); bats[3] = "start ElementClient.exe startbypatcher user: pwd:p\n";
+}
+static void proc(const wchar_t* login, DWORD exit = STILL_ACTIVE, bool noOpen = false) { pr[prN].login = login; pr[prN].exit = exit; pr[prN].noOpen = noOpen; ++prN; }
+static void test() {
+    wchar_t seen[LA_LOGIN_LEN];
+    rs(); CHECK(!DupCheck(0, seen) && !seen[0]);                                         // никого нет
+    proc(L"ANNA"); CHECK(DupCheck(0, seen) && EqNoCase(seen, L"anna"));                  // регистр не важен
+    CHECK(!DupCheck(1, seen) && !seen[0]);                                               // другой логин при том же нике — не дубль
+    CHECK(DupCheck(2, seen));                                                            // вторая запись того же аккаунта
+    CHECK(g_sbuf[0] == 0 && g_sbuf[60] == 0);                                            // батник с паролем стёрт из памяти
+    rs(); proc(L"old"); CHECK(!DupCheck(0, seen));                                       // сверяется батник, а не сохранённый логин
+    rs(); proc(L"anna", 0); CHECK(!DupCheck(0, seen));                                   // завершённый процесс не в счёт
+    rs(); proc(L"anna", STILL_ACTIVE, true); CHECK(!DupCheck(0, seen));                  // не открылся — не блокируем
+    rs(); proc(L""); CHECK(!DupCheck(0, seen));                                          // логин процесса не читается — не блокируем
+    rs(); proc(L""); proc(L"zz"); proc(L"anna"); CHECK(DupCheck(0, seen));
+    rs(); proc(L""); CHECK(!DupCheck(3, seen) && logins == 0);                           // пустой user: в батнике — не проверяется
+    rs(); proc(L"anna"); bats[0] = NULL; CHECK(!DupCheck(0, seen)); CHECK(!DupCheck(-1, seen) && !DupCheck(99, seen));
+    rs(); proc(L"anna"); g_noDup = false; CHECK(!DupCheck(0, seen) && logins == 0); DupLaunched(0); g_noDup = true; prN = 0; CHECK(!DupCheck(0, seen));
+    // русский логин: батник cp866 читается cmd по OEM
+    rs(); bats[0] = BAT("\xA0\xAD\xAD\xA0"); proc(L"анна"); CHECK(DupCheck(0, seen));
+    rs(); bats[0] = BAT("\xE0\xED\xED\xE0"); proc(L"анна"); CHECK(DupCheck(0, seen));   // и cp1251 как есть
+    // только что запущен: процесса ещё нет
+    rs(); DupLaunched(0); CHECK(DupCheck(0, seen) && !seen[0]); CHECK(DupCheck(2, seen) && !DupCheck(1, seen));
+    now += DUP_PEND_MS - 1; CHECK(DupCheck(0, seen)); now += 1; CHECK(!DupCheck(0, seen));
+    rs(); DupLaunched(0); proc(L"anna"); CHECK(DupCheck(0, seen)); prN = 0; CHECK(!DupCheck(0, seen));   // процесс был виден и пропал: можно сразу
+    CHECK(openH == 0);
+    // пропуск берёт окно под слежение
+    rs(); proc(L"Anna"); CHECK(DupSkip(0) && g_trkN == 1 && g_trk[0].st == 2 && EqNoCase(g_trk[0].login, L"anna") && CmpNoCase(g_trk[0].file, L"a00.bat") == 0 && g_refOk && g_refFresh);
+    CHECK(DupSkip(0) && g_trkN == 1); CHECK(DupSkip(2) && g_trkN == 1);                  // тот же логин дважды не берётся
+    CHECK(!DupSkip(1) && g_trkN == 1);
+    rs(); DupLaunched(0); CHECK(DupSkip(0) && g_trkN == 0);                              // окна ещё нет — следить не за чем
+    rs(); TrkSeen(0, L"first"); TrkSeen(0, L"anna"); CHECK(g_trkN == 1);                    // запись уже под слежением
+    rs(); g_trkN = MAX_ACC; TrkSeen(0, L"anna"); CHECK(g_trkN == MAX_ACC); g_trkN = 0; TrkSeen(-1, L"a"); TrkSeen(99, L"a"); CHECK(g_trkN == 0);
+}
+}
+
+// чистая логика защиты: «только что запущенные», одинаковые ники, тексты всплывашек
+static void test_dup_logic() {
+    auto set = [](int i, const wchar_t* login, const wchar_t* nick) { CopyStr(g_acc[i].login, login, LA_LOGIN_LEN); CopyStr(g_acc[i].nick, nick, LA_NICK_LEN); };
+    g_accN = 4; memset(g_acc, 0, sizeof g_acc); g_nameMode = 0; PendClear();
+    PendAdd(L"anna", 1000); CHECK(PendHas(L"ANNA", 1000) && !PendHas(L"bob", 1000));
+    CHECK(PendHas(L"anna", 1000 + DUP_PEND_MS - 1) && !PendHas(L"anna", 1000 + DUP_PEND_MS));
+    PendAdd(L"Anna", 50000); CHECK(PendHas(L"anna", 50000 + DUP_PEND_MS - 1)); PendDrop(L"ANNA"); CHECK(!PendHas(L"anna", 50000));
+    PendDrop(L"nobody"); PendAdd(L"", 5); CHECK(!PendHas(L"", 5) && !g_pend[0].on);
+    PendAdd(L"a", 0xFFFFFF00u); CHECK(PendHas(L"a", 100)); PendClear(); CHECK(!PendHas(L"a", 100));
+    for (int i = 0; i < MAX_ACC + 3; ++i) { wchar_t l[16]; swprintf(l, 16, L"p%d", i); PendAdd(l, 1000); CHECK(PendHas(l, 1000)); }
+    PendClear(); PendAdd(L"x", 1000); PendAdd(L"y", 1000); PendDrop(L"x"); PendAdd(L"z", 1000); CHECK(PendHas(L"y", 1000) && PendHas(L"z", 1000));
+    PendClear(); PendAdd(L"q", 1000); PendAdd(L"w", 1000); PendAdd(L"q", 2000); PendDrop(L"q"); CHECK(!PendHas(L"q", 2000));   // одна запись на логин
+    set(0, L"a1", L"Вася"); set(1, L"a2", L"Вася"); set(2, L"a3", L"Петя"); set(3, L"a1", L"Петя");
+    CHECK(NickShared(0) && NickShared(1) && NickShared(2) && !NickShared(-1) && !NickShared(99));
+    set(3, L"a1", L"Вася"); CHECK(!NickShared(2));
+    set(1, L"a2", L"Коля"); CHECK(!NickShared(0));                       // тот же ник у записи того же аккаунта — не другой аккаунт
+    set(1, L"a2", L"Вася");
+    wchar_t t[300]; int ix[3] = { 0, 1, 2 };
+    DupText(t, 300, ix, 1); CHECK(wcscmp(t, L"Уже запущен, пропущен: Вася (a1)") == 0);
+    DupText(t, 300, ix, 3); CHECK(wcscmp(t, L"Уже запущены, пропущены: Вася (a1), Вася (a2), Петя") == 0);
+    g_nameMode = 1; DupText(t, 300, ix, 2); CHECK(wcscmp(t, L"Уже запущены, пропущены: a1, a2") == 0); g_nameMode = 0;
+    ToastNames(t, 300, ix, 1, 56, 2); CHECK(wcscmp(t, L"Вася") == 0);       // обычные всплывашки без изменений
+    set(0, L"a1", L""); CHECK(!NickShared(0)); DupText(t, 300, ix, 1); CHECK(wcscmp(t, L"Уже запущен, пропущен: a1") == 0);
+    DupText(t, 20, ix, 3); CHECK(lstrlenW(t) < 20);
+    PendClear();
+}
+
 int main() {
+    test_dup_logic();
     gfx::test();
+    dupt::test();
+    memset(g_acc, 0, sizeof g_acc); g_accN = 0; g_noDup = true;
     int closed[200];
     // 1. «все пачки»: 10 аккаунтов, одновременно не больше 4, окно закрывается через 40 с после запуска
     reset(); memset(closed, 0, sizeof closed);
@@ -445,6 +556,36 @@ int main() {
     // удаление записи сдвигает метки следующих
     reset(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 1; g_running = 1;
     LaunchOne(1); LaunchStart(pq, 2, false, 1, 2); CHECK(g_lqN == 3 && QDelRun(0) == 1 && g_lq[0] == 10 && g_lqTag[0] == 2 && g_lqTag[1] == 2); LaunchStop(false);
+    // 17. уже запущенные аккаунты пропускаются, остальные идут
+    auto lg = [&]() { for (int i = 0; i < 40; ++i) { wchar_t l[16]; swprintf(l, 16, L"u%02d", i); CopyStr(g_acc[i].login, l, LA_LOGIN_LEN); } };
+    reset(); lg(); g_availMb = 9000; g_minGfx = true; g_dupAt[2] = true; LaunchOne(2);                    // один и уже запущен
+    CHECK(g_launchedN == 0 && !g_lqOn && !g_timer && g_gfxCalls == 0 && g_hlN == 0 && g_toasts == 1 && g_lastMs == 4000 && wcscmp(g_lastToast, L"Уже запущен, пропущен: u02") == 0);
+    reset(); lg(); g_availMb = 9000; g_delay = 5; g_dupAt[1] = true; LaunchStart(idx, 3, false, 1, 1);     // дубль в середине
+    CHECK(g_launchedN == 1 && g_launched[0] == 0);
+    g_now += 5000; LaunchStep(); CHECK(g_launchedN == 2 && g_launched[1] == 2 && !g_lqOn && wcsstr(g_lastToast, L"Запущено 3 из 3: u02\nУже запущен, пропущен: u01"));
+    CHECK(g_pendCalls == 2 && g_trkCalls == 2);
+    reset(); lg(); g_availMb = 9000; g_dupAt[0] = g_dupAt[1] = true; LaunchStart(idx, 3, false, 1, 1);     // первые два — дубли: третий сразу
+    CHECK(g_launchedN == 1 && g_launched[0] == 2 && !g_lqOn && wcsstr(g_lastToast, L"Сейчас: u02\nУже запущены, пропущены: u00, u01"));
+    reset(); lg(); g_availMb = 9000; g_delay = 5; g_dupAt[1] = g_dupAt[2] = true; LaunchStart(idx, 3, false);   // остаток из одних дублей
+    g_hlN = 0; g_now += 5000; LaunchStep(); CHECK(!g_lqOn && !g_timer && g_launchedN == 1 && g_hlN == 0 && wcscmp(g_lastToast, L"Уже запущены, пропущены: u01, u02") == 0);
+    reset(); lg(); g_availMb = 9000; g_dupAt[0] = g_dupAt[1] = g_dupAt[2] = true; g_rsN = 3; g_rs[0] = 0; g_rs[1] = 1; g_rs[2] = 2; LaunchResume();
+    CHECK(!g_lqOn && g_rsN == 0 && g_launchedN == 0);
+    reset(); lg(); g_availMb = 9000; g_dupAt[0] = true; g_rsN = 2; LaunchStart(idx, 1, false); CHECK(g_rsN == 2);   // чужой остаток не стирается
+    // лимит окон: дубль в голове не «ждёт», а пропускается; пока очередь ждёт, повторных проверок нет
+    reset(); lg(); g_availMb = 9000; g_delay = 1; g_maxOpen = 1; g_running = 1; g_dupAt[0] = true; LaunchStart(idx, 3, true, 2);
+    CHECK(g_launchedN == 0 && g_lqBlocked && wcsstr(g_lastToast, L"Ждёт запуска: u01") && wcsstr(g_lastToast, L"пропущен: u00"));
+    int rd = g_dupReads; for (int sx = 0; sx < 5; ++sx) { g_now += 1000; LaunchStep(); } CHECK(g_dupReads == rd);
+    g_dupAt[1] = true; g_running = 0; g_now += 1000; LaunchStep();                                        // пока ждали, u01 запустили вручную
+    CHECK(g_launchedN == 1 && g_launched[0] == 2 && wcsstr(g_lastToast, L"пропущен: u01"));
+    reset(); lg(); g_availMb = 9000; g_delay = 1; g_maxOpen = 1; g_running = 1; LaunchStart(idx, 1, true, 2); g_dupAt[0] = true; g_running = 0; g_now += 1000; LaunchStep();
+    CHECK(!g_lqOn && g_launchedN == 0 && wcsstr(g_lastToast, L"пропущен: u00"));
+    reset(); lg(); g_availMb = 9000; g_delay = 1; g_maxOpen = 1; g_running = 1; LaunchStart(idx, 2, true, 2); g_dupAt[0] = true; g_now += 1000; LaunchStep();   // лимит занят, дубль замечен позже
+    CHECK(g_lqPos == 0 && g_lqOn); LaunchStop(false);
+    // режим «очередь»: уже запущенное не добавляется; ручной режим с идущей очередью отвечает как раньше
+    reset(); lg(); g_launchMode = 1; g_availMb = 9000; g_maxOpen = 1; g_running = 1; LaunchOne(1); g_dupAt[5] = true; LaunchOne(5);
+    CHECK(g_lqN == 1 && wcscmp(g_lastToast, L"Уже запущен, пропущен: u05") == 0); LaunchStop(false);
+    reset(); lg(); g_availMb = 9000; LaunchStart(idx, 3, false); g_dupAt[5] = true; LaunchOne(5); CHECK(wcsstr(g_lastToast, L"уже идёт") != NULL); LaunchStop(false);
+    reset(); lg(); g_availMb = 9000; g_failIdx = 0; LaunchOne(0); CHECK(g_pendCalls == 0);                  // неудачный запуск не помечается
     printf("checks=%d fails=%d\n", checks, fails);
     return fails ? 1 : 0;
 }

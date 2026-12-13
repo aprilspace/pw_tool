@@ -131,6 +131,8 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_SET_HIST 137      // кнопка «История запусков...» в настройках
 #define IDC_EXPAND   138      // галочка «Раскрывать пачки в верхнем меню» в настройках
 #define IDC_EXHINT   139      // серое пояснение под ней
+#define IDC_NODUP    670      // галочка «Не запускать уже запущенный аккаунт»
+#define IDC_NDHINT   671      // серое пояснение под ней
 #define IDC_NMODE    146      // кнопка «Подпись в трее: …» в настройках
 #define IDC_GFXT     148      // кнопка «Шаблоны графики...» в настройках
 #define IDC_NMHINT   147      // серое пояснение под ней
@@ -1466,6 +1468,7 @@ struct DarkCtx {
     int mingfx;              // галочка «Минимум графики перед запуском» в окне настроек
     int marks;               // галочка «Отмечать запущенные и закрытые окна» в окне настроек
     int expand;              // галочка «Раскрывать пачки в верхнем меню» в окне настроек
+    int nodup;               // галочка «Не запускать уже запущенный аккаунт» в окне настроек
     int nameMode;            // подпись аккаунтов в трее (0..2) в окне настроек
     const wchar_t* text;     // текст сообщения
     UINT icon;               // MB_ICONERROR / MB_ICONWARNING / MB_ICONQUESTION
@@ -1559,14 +1562,14 @@ static void DrawDarkItem(const DRAWITEMSTRUCT* di, const DarkCtx* c) {
     SetTextColor(dc, CL_TEXT);
 
     const bool theme = di->CtlID >= IDC_TH_SYS && di->CtlID <= IDC_TH_LIGHT;
-    if (theme || di->CtlID == IDC_MINGFX || di->CtlID == IDC_MARKS || di->CtlID == IDC_EXPAND) {                              // переключатель темы или галочка: скруглённый квадрат
+    if (theme || di->CtlID == IDC_MINGFX || di->CtlID == IDC_MARKS || di->CtlID == IDC_EXPAND || di->CtlID == IDC_NODUP) {                              // переключатель темы или галочка: скруглённый квадрат
         HBRUSH b = CreateSolidBrush(CL_BG);
         FillRect(dc, &rc, b);
         DeleteObject(b);
         const int S = 14;
         int bx = rc.left + 2;
         int by = (rc.top + rc.bottom - S) / 2 + 1;                         // по центру строки текста (+1: буквы визуально чуть ниже)
-        bool on = theme ? (int)(di->CtlID - IDC_TH_SYS) == c->sel : (di->CtlID == IDC_MARKS ? c->marks != 0 : di->CtlID == IDC_EXPAND ? c->expand != 0 : c->mingfx != 0);
+        bool on = theme ? (int)(di->CtlID - IDC_TH_SYS) == c->sel : (di->CtlID == IDC_MARKS ? c->marks != 0 : di->CtlID == IDC_EXPAND ? c->expand != 0 : di->CtlID == IDC_NODUP ? c->nodup != 0 : c->mingfx != 0);
         HBRUSH fb = CreateSolidBrush(on ? CL_ACCENT : CL_EDIT);
         HPEN pen = CreatePen(PS_SOLID, 1, on ? CL_ACCENT : CL_EDGE_HOT);
         HGDIOBJ ob = SelectObject(dc, fb);
@@ -2128,6 +2131,7 @@ static int  g_maxOpen;                 // макс. одновременно о�
 static unsigned char g_lqTag[MAX_ACC]; // у записи очереди: 0 — отдельное окно, k+1 — окно из пачки k
 static bool g_lqHold;                  // очередь на паузе (таймер остановлен)
 static int  g_nameMode;                // подпись аккаунта в трее: 0 — ник, если нет — логин; 1 — только логин; 2 — ник (логин)
+static bool g_noDup = true;            // не запускать аккаунт, клиент которого уже есть (сравнение по логину)
 
 static int UtoW(wchar_t* out, unsigned v) {
     wchar_t t[12];
@@ -2802,14 +2806,23 @@ static void FitLogins(wchar_t* out, int cap, const wchar_t* prefix, const int* i
     }
     if (added < n) Cat(out, cap, L", …");
 }
-// Имена для всплывашки (как в трее, без «&&»): через запятую, строки до lineLen символов, не больше maxLines; остальные — «…и ещё N»
-static void ToastNames(wchar_t* out, int cap, const int* idx, int n, int lineLen, int maxLines) {
+// Ник аккаунта i есть и у другого аккаунта (другой логин): по одному нику их не различить
+static bool NickShared(int i) {
+    if (i < 0 || i >= g_accN || !g_acc[i].nick[0]) return false;
+    for (int j = 0; j < g_accN; ++j)
+        if (j != i && CmpNoCase(g_acc[j].nick, g_acc[i].nick) == 0 && CmpNoCase(g_acc[j].login, g_acc[i].login) != 0) return true;
+    return false;
+}
+
+// Имена для всплывашки (как в трее, без «&&»): через запятую, строки до lineLen символов, не больше maxLines; остальные — «…и ещё N».
+// uniq: при одинаковых никах добавить логин (чтобы было видно, о каком аккаунте речь).
+static void ToastNames(wchar_t* out, int cap, const int* idx, int n, int lineLen, int maxLines, bool uniq = false) {
     out[0] = 0;
     int line = 1, len = 0;
     for (int m = 0; m < n; ++m) {
         if (idx[m] < 0 || idx[m] >= g_accN) continue;
         wchar_t t[LA_LOGIN_LEN + LA_NICK_LEN + 8], num[12];
-        AccLabelM(g_acc[idx[m]], g_nameMode, t, LA_LOGIN_LEN + LA_NICK_LEN + 8);
+        AccLabelM(g_acc[idx[m]], (uniq && g_nameMode != 1 && NickShared(idx[m])) ? 2 : g_nameMode, t, LA_LOGIN_LEN + LA_NICK_LEN + 8);
         const int l = lstrlenW(t);
         const int tail = (line >= maxLines && m < n - 1) ? 11 : 0;   // место под «, …и ещё NN»
         if (len && len + 2 + l + tail > lineLen) {
@@ -2830,6 +2843,47 @@ static void ToastNames(wchar_t* out, int cap, const int* idx, int n, int lineLen
         len += l;
     }
 }
+// ---- защита от повторного запуска ----
+// Между запуском батника и появлением процесса клиента проходят секунды: всё это время аккаунт считается запущенным.
+// Как только клиент с этим логином увиден в списке процессов (или убит по F12), запись снимается: дальше решает только список.
+#define DUP_PEND_MS 20000u
+struct Pend { wchar_t login[LA_LOGIN_LEN]; unsigned t; bool on; };
+static Pend g_pend[MAX_ACC];
+
+static int PendFind(const wchar_t* login) {
+    for (int i = 0; i < MAX_ACC; ++i) if (g_pend[i].on && CmpNoCase(g_pend[i].login, login) == 0) return i;
+    return -1;
+}
+
+static void PendAdd(const wchar_t* login, unsigned now) {
+    if (!login[0]) return;
+    int k = PendFind(login);
+    for (int i = 0; k < 0 && i < MAX_ACC; ++i) if (!g_pend[i].on || now - g_pend[i].t >= DUP_PEND_MS) k = i;
+    if (k < 0) k = 0;
+    CopyStr(g_pend[k].login, login, LA_LOGIN_LEN);
+    g_pend[k].t = now;
+    g_pend[k].on = true;
+}
+
+static void PendDrop(const wchar_t* login) {
+    const int k = PendFind(login);
+    if (k >= 0) g_pend[k].on = false;
+}
+
+static void PendClear() { for (int i = 0; i < MAX_ACC; ++i) g_pend[i].on = false; }
+
+static bool PendHas(const wchar_t* login, unsigned now) {
+    const int k = PendFind(login);
+    return k >= 0 && now - g_pend[k].t < DUP_PEND_MS;
+}
+
+// «Уже запущен, пропущен: имя» / «Уже запущены, пропущены: имя, имя»
+static void DupText(wchar_t* out, int cap, const int* idx, int n) {
+    out[0] = 0;
+    Cat(out, cap, n == 1 ? L"Уже запущен, пропущен: " : L"Уже запущены, пропущены: ");
+    ToastNames(out + lstrlenW(out), cap - lstrlenW(out), idx, n, 56, 2, true);
+}
+
 // ---- плашка окна: чистая логика (поля, разбор командной строки, форматы, кольцо замеров, текст о расходе) ----
 #define INFO_LOGIN   1
 #define INFO_ROLE    2
@@ -3558,6 +3612,7 @@ static void LoadLaunch() {
     g_demand = DEF_DEMAND_PCT;
     g_asked = false;
     g_minGfx = false;
+    g_noDup = true;
     g_expandTop = false;
     g_nameMode = 0;
     g_launchMode = 0;
@@ -3578,6 +3633,7 @@ static void LoadLaunch() {
     g_demand = (v >= MIN_DEMAND_PCT && v <= MAX_DEMAND_PCT) ? v : DEF_DEMAND_PCT;
     g_asked = GetPrivateProfileIntW(L"launch", L"asked", 0, g_ini) != 0;
     g_minGfx = GetPrivateProfileIntW(L"launch", L"mingfx", 0, g_ini) != 0;
+    g_noDup = GetPrivateProfileIntW(L"launch", L"nodup", 1, g_ini) != 0;
     g_expandTop = GetPrivateProfileIntW(L"launch", L"expandtop", 0, g_ini) != 0;
     v = (int)GetPrivateProfileIntW(L"launch", L"namemode", 0, g_ini);
     g_nameMode = (v >= 0 && v <= 2) ? v : 0;
@@ -3626,6 +3682,7 @@ static void SaveLaunch() {
     WritePrivateProfileStringW(L"launch", L"parmax", NULL, g_ini);       // старый ключ (потолок параллельной загрузки) больше не используется
     WritePrivateProfileStringW(L"launch", L"asked", g_asked ? L"1" : L"0", g_ini);
     WritePrivateProfileStringW(L"launch", L"mingfx", g_minGfx ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"launch", L"nodup", g_noDup ? L"1" : L"0", g_ini);
     WritePrivateProfileStringW(L"launch", L"expandtop", g_expandTop ? L"1" : L"0", g_ini);
     UtoW(num, (unsigned)(g_nameMode < 0 || g_nameMode > 2 ? 0 : g_nameMode));
     WritePrivateProfileStringW(L"launch", L"namemode", num, g_ini);
@@ -3953,6 +4010,77 @@ static void TrkLaunched(int i);          // слежение за окном з�
 static void SessCancel(bool say);        // отмена умного запуска (ниже)
 static void SessSave();
 static int  g_sess;                      // умный запуск: 0 нет, 1 идёт, 2 на паузе
+static void TrkSeen(int i, const wchar_t* login);     // уже открытое окно аккаунта берётся под слежение
+
+// >>> DUP
+// Уже запущен ли аккаунт: логин берётся из его батника СЕЙЧАС и сверяется с user: в командной строке каждого живого
+// elementclient.exe. Командная строка есть с создания процесса, поэтому видны и грузящиеся, и зависшие окна. Ник (role:)
+// не участвует. Логин неизвестен или командная строка не читается — запуск не блокируется.
+struct DupKey { wchar_t a[LA_LOGIN_LEN], b[LA_LOGIN_LEN]; };   // две кодировки: программы (ANSI) и cmd.exe (OEM)
+
+static void DupKeys(int i, DupKey* k) {
+    k->a[0] = 0;
+    k->b[0] = 0;
+    wchar_t path[MAX_PATH];
+    if (i < 0 || i >= g_accN || !MakePath(path, g_dir, g_acc[i].file)) return;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD got = 0;
+    const BOOL ok = ReadFile(f, g_sbuf, LA_BUF, &got, NULL);
+    CloseHandle(f);
+    char l8[LA_LOGIN_LEN];
+    l8[0] = 0;
+    if (ok && ParseBat(g_sbuf, (int)got, l8, LA_LOGIN_LEN) && l8[0]) {
+        if (MultiByteToWideChar(CP_ACP, 0, l8, -1, k->a, LA_LOGIN_LEN) <= 1) k->a[0] = 0;
+        if (MultiByteToWideChar(CP_OEMCP, 0, l8, -1, k->b, LA_LOGIN_LEN) <= 1) k->b[0] = 0;
+    }
+    for (unsigned j = 0; j < LA_BUF; ++j) g_sbuf[j] = 0;          // в батнике есть пароль
+}
+
+// Есть ли живой клиент с таким логином; login получает его логин из командной строки
+static bool DupRunning(const DupKey& k, wchar_t* login) {
+    DWORD pid[MAX_CLIENTS];
+    const int n = FindTargets(pid);
+    for (int j = 0; j < n; ++j) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid[j]);
+        if (!h) continue;
+        DWORD code = 0;
+        const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;   // завершённые, но ещё в списке, не в счёт
+        CloseHandle(h);
+        if (!alive) continue;
+        TrkLogin(pid[j], login);
+        if (login[0] && (EqNoCase(login, k.a) || EqNoCase(login, k.b))) return true;
+    }
+    login[0] = 0;
+    return false;
+}
+
+// true — аккаунт i уже запущен или только что запущен; seen — логин найденного клиента (пусто, если клиента ещё нет)
+static bool DupCheck(int i, wchar_t* seen) {
+    seen[0] = 0;
+    if (!g_noDup) return false;
+    DupKey k;
+    DupKeys(i, &k);
+    if (!k.a[0]) return false;
+    if (DupRunning(k, seen)) { PendDrop(k.a); return true; }
+    return PendHas(k.a, GetTickCount());
+}
+
+// Для очереди: то же, и открытое окно берётся под слежение (закрытие по F12 поставит галочку)
+static bool DupSkip(int i) {
+    wchar_t seen[LA_LOGIN_LEN];
+    if (!DupCheck(i, seen)) return false;
+    if (seen[0]) TrkSeen(i, seen);
+    return true;
+}
+
+static void DupLaunched(int i) {
+    if (!g_noDup) return;
+    DupKey k;
+    DupKeys(i, &k);
+    PendAdd(k.a, GetTickCount());
+}
+// <<< DUP
 
 static DWORD g_lqNextAt, g_lqLast;     // когда можно запускать следующее окно; когда запущено последнее
 static bool  g_lqLimit, g_lqBlocked;   // у очереди есть ограничение открытых окон (умный запуск, режим «очередь»); очередь ждёт условий
@@ -3987,10 +4115,10 @@ static void LaunchStop(bool say) {                          // say = true: ос�
 }
 
 static bool    g_lqCompose;            // идёт LaunchStart: сообщение первого шага входит в сводку, а не затирает её
-static wchar_t g_lqNote[200];
+static wchar_t g_lqNote[300];
 
 static void LaunchNote(const wchar_t* t) {
-    if (g_lqCompose) CopyStr(g_lqNote, t, 200);
+    if (g_lqCompose) CopyStr(g_lqNote, t, 300);
     else ShowToast(t);
 }
 
@@ -4002,6 +4130,12 @@ static void NameLine(wchar_t* out, int cap, const wchar_t* head, int i, const wc
     Cat(out, cap, tail);
 }
 
+// Снимает с головы очереди уже запущенные аккаунты (интервал и лимит окон на них не тратятся)
+static int DupDrop(int* skip, int ns) {
+    while (g_lqPos < g_lqN && ns < MAX_ACC && DupSkip(g_lq[g_lqPos])) skip[ns++] = g_lq[g_lqPos++];
+    return ns;
+}
+
 // Один шаг очереди; таймер тикает раз в секунду, пока очередь не пуста. Окно запускается, когда прошёл интервал и
 // выполнены условия LaunchGate по ФАКТИЧЕСКОМУ состоянию (сколько клиентов сейчас открыто, сколько ОЗУ свободно), а не
 // по расчёту: закрытые через F12 окна освобождают место следующим аккаунтам.
@@ -4009,7 +4143,9 @@ static void LaunchStep() {
     if (!g_lqOn || g_lqHold) return;
     DWORD now = GetTickCount();
     if ((int)(now - g_lqNextAt) < 0) return;
-    if (g_lqPos >= g_lqN) { LaunchStop(false); return; }
+    int skip[MAX_ACC];
+    int ns = g_lqBlocked ? 0 : DupDrop(skip, 0);     // пока очередь ждёт, процессы и батник каждую секунду не читаются
+    wchar_t dt[300];
     int running = CountClients();
     if (g_lqHaveLast && (DWORD)(now - g_lqLast) < 3000) ++running;   // только что запущенное окно может ещё не быть в списке процессов
     unsigned avail = 0xFFFFFFFFu;                                  // не удалось узнать — не блокируем
@@ -4017,21 +4153,30 @@ static void LaunchStep() {
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) avail = (unsigned)(ms.ullAvailPhys >> 20);
     int gate = LaunchGate(g_lqLimit, running, MaxOpen(), avail, g_clientMb);
-    if (gate != GATE_OK) {
+    if (gate != GATE_OK && g_lqPos < g_lqN) {
+        dt[0] = 0;
+        if (ns) DupText(dt, 300, skip, ns);
         if (!g_lqBlocked) {
             g_lqBlocked = true;
-            wchar_t w[200];
-            NameLine(w, 200, L"Ждёт запуска: ", g_lq[g_lqPos],
+            wchar_t w[300];
+            NameLine(w, 300, L"Ждёт запуска: ", g_lq[g_lqPos],
                      gate == GATE_FULL ? L" — закройте готовые окна (F12)" : L" — не хватает свободной ОЗУ");
+            if (ns) { Cat(w, 300, L"\n"); Cat(w, 300, dt); }
             LaunchNote(w);
         }
+        return;
+    }
+    if (g_lqBlocked) ns = DupDrop(skip, ns);                       // пока ждали, аккаунт могли запустить вручную
+    if (g_lqPos >= g_lqN) {                                        // остались только уже запущенные
+        if (ns) { DupText(dt, 300, skip, ns); LaunchNote(dt); }
+        LaunchStop(false);
         return;
     }
     g_lqBlocked = false;
     int i = g_lq[g_lqPos++];
     const bool ok = LaunchBat(i);
-    if (ok) TrkLaunched(i);
-    wchar_t head[64], note[200], num[12];
+    if (ok) { TrkLaunched(i); DupLaunched(i); }
+    wchar_t head[64], note[300], num[12];
     head[0] = 0;
     if (g_lqCompose) {                                      // первое окно: строка внутри сводки
         Cat(head, 64, ok ? L"Сейчас: " : L"Не удалось запустить: ");
@@ -4042,7 +4187,8 @@ static void LaunchStep() {
         UtoW(num, (unsigned)g_lqN); Cat(head, 64, num);
         Cat(head, 64, L": ");
     }
-    NameLine(note, 200, head, i, ok ? L"" : L" (см. pw_tool.log)");
+    NameLine(note, 300, head, i, ok ? L"" : L" (см. pw_tool.log)");
+    if (ns) { DupText(dt, 300, skip, ns); Cat(note, 300, L"\n"); Cat(note, 300, dt); }
     LaunchNote(note);
     g_lqLast = now;
     g_lqHaveLast = true;
@@ -4113,9 +4259,21 @@ static void LaunchStart(const int* idx, int n, bool limitOpen, int kind = 0, int
     if (n <= 0) return;
     const bool qm = g_launchMode == 1;                      // режим «очередь»: всё встаёт в одну очередь, всегда с лимитом открытых окон
     const int tag = (kind == 1 && kbatch >= 1 && kbatch <= MAX_ACC) ? kbatch : 0;
+    if (g_lqOn && !qm) { ShowToast(L"Запуск уже идёт: дождитесь конца или остановите его в меню"); return; }
+    {                                                       // всё, что просят, уже запущено: очередь, графика и история не трогаются
+        int dup[MAX_ACC];
+        int nd = 0;
+        while (nd < n && nd < MAX_ACC && DupSkip(idx[nd])) { dup[nd] = idx[nd]; ++nd; }
+        if (nd == n) {
+            wchar_t d[300];
+            DupText(d, 300, dup, nd);
+            if (kind == 4) g_rsN = 0;                       // продолжать нечего
+            ShowToast(d, 4000);
+            return;
+        }
+    }
     if (g_lqOn) {
-        if (qm) LaunchEnqueue(idx, n, tag, kind, kbatch);
-        else ShowToast(L"Запуск уже идёт: дождитесь конца или остановите его в меню");
+        LaunchEnqueue(idx, n, tag, kind, kbatch);
         return;
     }
     if (n > MAX_ACC) n = MAX_ACC;
@@ -4412,10 +4570,17 @@ static INT_PTR CALLBACK SwProc(HWND d, UINT m, WPARAM w, LPARAM l) {
                     !ShowMsgEx(d, L"Окна игры уже открыты: время и нагрузка замерятся неточно, а запуск того же аккаунта может "
                                   L"выбросить вас из игры. Всё равно начать?", MB_ICONQUESTION, true))
                     return TRUE;
+                wchar_t seen[LA_LOGIN_LEN];
+                if (DupCheck(c->acc, seen)) {
+                    ShowMsg(d, L"Этот аккаунт уже запущен, а замеру нужно новое окно. Закройте его окно или выберите другой аккаунт.",
+                            MB_ICONWARNING);
+                    return TRUE;
+                }
                 if (!LaunchBat(c->acc)) {
                     ShowMsg(d, L"Не удалось запустить батник (см. pw_tool.log).", MB_ICONERROR);
                     return TRUE;
                 }
+                DupLaunched(c->acc);
                 RearmHook();
                 c->t0 = GetTickCount();
                 c->el = 0;
@@ -5094,9 +5259,9 @@ static void OpenLaunch(HWND owner) {
     PutItem(p, buf, LBL, 196, 101, 176, 56, IDC_LA_H3, 0x0082,
             L"Меняет: время загрузки, нагрузку и память окна, резерв ОЗУ (кроме закрытых замком). Программа сама запустит "
             L"аккаунт: нажмите «Стоп» на выборе сервера и дойдите до игры. Резерв по умолчанию: Win 10 — 2,8 ГБ, Win 11 — 4,4 ГБ.");
-    PutItem(p, buf, LBL, 196, 159, 176, 28, IDC_LA_H9, 0x0082,
+    PutItem(p, buf, LBL, 196, 159, 176, 33, IDC_LA_H9, 0x0082,
             L"Замок справа от поля: закрыт — поле не редактируется, замер и расчёт его не меняют, но учитывают. Замки запоминаются.");
-    PutItem(p, buf, LBL, 196, 190, 176, 28, IDC_LA_INFO, 0x0082, L"");
+    PutItem(p, buf, LBL, 196, 194, 176, 28, IDC_LA_INFO, 0x0082, L"");
     // ----- внизу на всю ширину: шаг 2 -----
     PutItem(p, buf, SEC, 8, 232, 364, 10, IDC_LA_SEC4, 0x0082, L"2. Автоматический расчёт: «Аккаунтов в пачке» и «Интервал»");
     PutItem(p, buf, LBL, 8, 248, 86, 10, 0xFFFF, 0x0082, L"Аккаунтов в пачке:");
@@ -5968,10 +6133,26 @@ static void TrkRemove(int t) {
     --g_trkN;
 }
 
+// >>> SEEN
 static int TrkFind(const wchar_t* file) {
     for (int t = 0; t < g_trkN; ++t) if (CmpNoCase(g_trk[t].file, file) == 0) return t;
     return -1;
 }
+
+// Окно аккаунта уже открыто (запуск пропущен): берём под слежение, чтобы F12 поставил галочку и умный запуск его дождался.
+// Один логин дважды не берётся (две записи одного аккаунта).
+static void TrkSeen(int i, const wchar_t* login) {
+    if (i < 0 || i >= g_accN || g_trkN >= MAX_ACC || TrkFind(g_acc[i].file) >= 0) return;
+    for (int t = 0; t < g_trkN; ++t) if (EqNoCase(g_trk[t].login, login)) return;
+    const int f = g_trkN++;
+    CopyStr(g_trk[f].file, g_acc[i].file, LA_FILE_LEN);
+    CopyStr(g_trk[f].login, login, LA_LOGIN_LEN);
+    g_trk[f].t = GetTickCount();
+    g_trk[f].st = 2;
+    if (g_trkN == 1) { g_refT = g_trk[f].t; g_refOk = true; g_refFresh = true; }
+    SetTimer(g_hwnd, TIMER_TRK, 2000, NULL);
+}
+// <<< SEEN
 
 static void TrkLaunched(int i) {
     if (i < 0 || i >= g_accN) return;
@@ -6124,7 +6305,7 @@ static void SessResume() {
     g_sess = 1;
     g_refT = GetTickCount(); g_refOk = true; g_refFresh = true;
     LaunchResume();
-    if (!g_lqOn) { g_sess = 2; return; }
+    if (!g_lqOn && g_rsN > 0) { g_sess = 2; return; }       // остаток пуст (всё уже запущено) — сессия ждёт закрытия окон
     SessSave();
     SetTimer(g_hwnd, TIMER_TRK, 2000, NULL);
     SessPlateRefresh();
@@ -6146,6 +6327,7 @@ static void TrkClosed(const wchar_t* file, DWORD now) {
 
 // F12 убил окно игры: событие в историю, у отслеживаемого окна ставится «проработано» (окно закрыто намеренно)
 static void TrkKilled(const wchar_t* login) {
+    PendDrop(login);                                        // убитый аккаунт можно запускать сразу
     int t = -1, a = -1;
     wchar_t f[LA_FILE_LEN];
     f[0] = 0;
@@ -7019,6 +7201,8 @@ static void SaveSettings(HWND d) {
         g_minGfx = c->mingfx != 0;
         if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"mingfx", g_minGfx ? L"1" : L"0", g_ini);
         g_marksOn = c->marks != 0;
+        g_noDup = c->nodup != 0;
+        if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"nodup", g_noDup ? L"1" : L"0", g_ini);
         g_expandTop = c->expand != 0;
         if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"expandtop", g_expandTop ? L"1" : L"0", g_ini);
         g_nameMode = (c->nameMode < 0 || c->nameMode > 2) ? 0 : c->nameMode;
@@ -7385,7 +7569,7 @@ static void OpenKillSwitch(HWND owner) {
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 8, 296, 11, IDC_KS_ON, 0x0080,
             L"После F12 переключать на другое окно игры");
-    PutItem(p, buf, LBL, 8, 21, 296, 38, IDC_KS_H1, 0x0082,
+    PutItem(p, buf, LBL, 8, 21, 296, 41, IDC_KS_H1, 0x0082,
             L"Выкл: F12 только закрывает окно, а какое окно станет активным, решает сама Windows (обычно то, что было под ним). "
             L"Вкл: сразу после закрытия окна игры программа выводит вперёд другое окно игры, и вы продолжаете работу без "
             L"поиска окна мышью. На закрытие других программ по F12 это не влияет.");
@@ -7394,19 +7578,19 @@ static void OpenKillSwitch(HWND owner) {
     PutItem(p, buf, LBL, 8, 93, 296, 40, IDC_KS_H2, 0x0082, L"");
     PutItem(p, buf, LBL, 8, 138, 206, 10, 0xFFFF, 0x0082, L"Проверок фокуса после закрытия окна (1–20):");
     PutItem(p, buf, EDT, 218, 136, 30, 13, IDC_KS_N, 0x0081, L"");
-    PutItem(p, buf, LBL, 8, 151, 296, 52, IDC_KS_H3, 0x0082,
+    PutItem(p, buf, LBL, 8, 150, 296, 56, IDC_KS_H3, 0x0082,
             L"Когда закрываемое окно исчезает, Windows сама выбирает, кого активировать, и может перебить выбор программы. "
             L"Программа проверяет, что нужное окно в фокусе (нужно два верных замера подряд), и при необходимости ставит "
             L"фокус заново. Больше проверок — надёжнее при тяжёлом окне, которое долго закрывается; меньше — программа "
             L"быстрее освобождается. 1 — одна проверка без подтверждения. Если фокус иногда «прыгает» на другое окно, "
             L"увеличьте число. По умолчанию 6.");
-    PutItem(p, buf, LBL, 8, 207, 206, 10, 0xFFFF, 0x0082, L"Пауза между проверками, мс (5–100):");
-    PutItem(p, buf, EDT, 218, 205, 30, 13, IDC_KS_P, 0x0081, L"");
-    PutItem(p, buf, LBL, 8, 220, 296, 38, IDC_KS_H4, 0x0082,
+    PutItem(p, buf, LBL, 8, 209, 206, 10, 0xFFFF, 0x0082, L"Пауза между проверками, мс (5–100):");
+    PutItem(p, buf, EDT, 218, 207, 30, 13, IDC_KS_P, 0x0081, L"");
+    PutItem(p, buf, LBL, 8, 222, 296, 41, IDC_KS_H4, 0x0082,
             L"Сколько ждать между проверками. Windows перебивает фокус не мгновенно, поэтому слишком короткая пауза может "
             L"не поймать перебивание; длинная — ловит надёжнее, но пока идёт пауза, программа не отвечает на нажатия "
             L"(в том числе на F12). Если фокус прыгает — попробуйте увеличить паузу. По умолчанию 25 мс.");
-    PutItem(p, buf, LBL, 8, 262, 296, 33, IDC_KS_SUM, 0x0082, L"");
+    PutItem(p, buf, LBL, 8, 264, 296, 33, IDC_KS_SUM, 0x0082, L"");
     PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 196, 300, 54, 15, IDOK, 0x0080, L"Сохранить");
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 254, 300, 54, 15, IDCANCEL, 0x0080, L"Отмена");
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, KsProc, reinterpret_cast<LPARAM>(&c));
@@ -7453,10 +7637,11 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
             CheckDlgButton(d, IDC_MINGFX, c->mingfx ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(d, IDC_MARKS, c->marks ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(d, IDC_EXPAND, c->expand ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(d, IDC_NODUP, c->nodup ? BST_CHECKED : BST_UNCHECKED);
         }
         return TRUE;                              // фокус на поле ввода, текст выделен
     }
-    if (m == WM_CTLCOLORSTATIC && c && (GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_EXHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NMHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_AFFN)) {   // серое пояснение
+    if (m == WM_CTLCOLORSTATIC && c && (GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_EXHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NMHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_AFFN || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NDHINT)) {   // серое пояснение
         HDC dc = reinterpret_cast<HDC>(w);
         if (c->dark) {
             SetTextColor(dc, RGB(150, 150, 150));
@@ -7511,6 +7696,16 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
                     InvalidateRect(GetDlgItem(d, IDC_EXPAND), NULL, TRUE);
                 } else {
                     c->expand = IsDlgButtonChecked(d, IDC_EXPAND) == BST_CHECKED;
+                }
+            }
+            return TRUE;
+        case IDC_NODUP:
+            if (c && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED)) {
+                if (c->dark) {
+                    c->nodup = !c->nodup;
+                    InvalidateRect(GetDlgItem(d, IDC_NODUP), NULL, TRUE);
+                } else {
+                    c->nodup = IsDlgButtonChecked(d, IDC_NODUP) == BST_CHECKED;
                 }
             }
             return TRUE;
@@ -7580,6 +7775,7 @@ static void OpenSettings(HWND owner) {
     ctx.mingfx = g_minGfx ? 1 : 0;
     ctx.marks = g_marksOn ? 1 : 0;
     ctx.expand = g_expandTop ? 1 : 0;
+    ctx.nodup = g_noDup ? 1 : 0;
     ctx.nameMode = g_nameMode;
     ctx.text = NULL;
     ctx.icon = 0;
@@ -7591,46 +7787,53 @@ static void OpenSettings(HWND owner) {
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
-    PutW(p, 27);                                  // число элементов
-    PutW(p, 0); PutW(p, 0); PutW(p, 312); PutW(p, 357);
+    PutW(p, 29);                                  // число элементов
+    PutW(p, 0); PutW(p, 0); PutW(p, 496); PutW(p, 292);   // две колонки; вёрстку проверяет bash run.sh layout
     PutW(p, 0); PutW(p, 0);                       // без меню, стандартный класс окна
     PutS(p, L"Настройки pw_tool");
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 8, 296, 10, 0xFFFF, 0x0082,
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 8, 480, 10, 0xFFFF, 0x0082,
             L"Папка с игрой (в ней должна быть папка userdata):");
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-            8, 22, 238, 13, IDC_PATH, 0x0081, L"");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 250, 21, 54, 15, IDC_BROWSE, 0x0080, L"Обзор...");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 46, 140, 10, 0xFFFF, 0x0082, L"Тема оформления:");
-    PutItem(p, buf, RAD | (dk ? 0 : (WS_GROUP | WS_TABSTOP)), 14, 58, 134, 11, IDC_TH_SYS,   0x0080, L"Как в системе");
-    PutItem(p, buf, RAD,                                       14, 71, 134, 11, IDC_TH_DARK,  0x0080, L"Тёмная");
-    PutItem(p, buf, RAD,                                       14, 84, 134, 11, IDC_TH_LIGHT, 0x0080, L"Светлая");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 106, 140, 15, IDC_AUTOSTART, 0x0080, L"Добавить в автозапуск");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 126, 140, 15, IDC_LAUNCH, 0x0080, L"Запуск аккаунтов...");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 146, 148, 11, IDC_MINGFX, 0x0080,
+            8, 22, 424, 13, IDC_PATH, 0x0081, L"");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 436, 21, 52, 15, IDC_BROWSE, 0x0080, L"Обзор...");
+    // ----- левая колонка -----
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 44, 98, 10, 0xFFFF, 0x0082, L"Тема оформления:");
+    PutItem(p, buf, RAD | (dk ? 0 : (WS_GROUP | WS_TABSTOP)), 14, 56, 92, 11, IDC_TH_SYS,   0x0080, L"Как в системе");
+    PutItem(p, buf, RAD,                                       14, 69, 92, 11, IDC_TH_DARK,  0x0080, L"Тёмная");
+    PutItem(p, buf, RAD,                                       14, 82, 92, 11, IDC_TH_LIGHT, 0x0080, L"Светлая");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 110, 44, 118, 10, 0xFFFF, 0x0082, L"Расположение уведомлений:");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOTIFY, 110, 56, 116, 60, IDC_POS, 0x0082, L"");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 122, 108, 15, IDC_AUTOSTART, 0x0080, L"Добавить в автозапуск");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 120, 122, 108, 15, IDC_LAUNCH, 0x0080, L"Запуск аккаунтов...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 140, 108, 15, IDC_SET_INFO, 0x0080, L"Экранный оверлей (OSD)...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 120, 140, 108, 15, IDC_SET_HIST, 0x0080, L"История запусков...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 158, 108, 15, IDC_KSET, 0x0080, L"Переключение после F12...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 120, 158, 108, 15, IDC_GFXT, 0x0080, L"Шаблоны графики...");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 180, 220, 11, IDC_MINGFX, 0x0080,
             L"Минимум графики перед запуском");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 162, 296, 11, IDC_MARKS, 0x0080,
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 195, 220, 11, IDC_MARKS, 0x0080,
             L"Отмечать галочками запущенные и закрытые окна");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 180, 84, 10, 0xFFFF, 0x0082, L"Сброс отметок в:");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 94, 177, 34, 13, IDC_RESET, 0x0081, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 134, 180, 170, 10, 0xFFFF, 0x0082, L"(ЧЧ:ММ, раз в сутки)");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 160, 46, 144, 10, 0xFFFF, 0x0082, L"Расположение уведомлений:");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOTIFY, 160, 58, 128, 66, IDC_POS, 0x0082, L"");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 160, 128, 144, 15, IDC_SET_INFO, 0x0080, L"Экранный оверлей (OSD)...");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 160, 145, 144, 15, IDC_SET_HIST, 0x0080, L"История запусков...");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 197, 296, 11, IDC_EXPAND, 0x0080,
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 8, 212, 82, 10, 0xFFFF, 0x0082, L"Сброс отметок в:");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 94, 209, 34, 13, IDC_RESET, 0x0081, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE, 134, 212, 94, 10, 0xFFFF, 0x0082, L"(ЧЧ:ММ, раз в сутки)");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 8, 229, 220, 11, IDC_NODUP, 0x0080,
+            L"Не запускать уже запущенный аккаунт");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 242, 220, 28, IDC_NDHINT, 0x0082,
+            L"Перед каждым запуском проверяется логин (user:) открытых окон. Уже запущенный пропускается; "
+            L"одинаковые ники не мешают.");
+    // ----- правая колонка -----
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : BS_AUTOCHECKBOX), 236, 44, 252, 11, IDC_EXPAND, 0x0080,
             L"Раскрывать пачки в верхнем меню (выбор одного аккаунта)");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 210, 296, 38, IDC_EXHINT, 0x0082,
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 57, 252, 58, IDC_EXHINT, 0x0082,
             L"Выкл: пачка запускается одним щелчком. Рекомендуется, если вы чаще запускаете пачки целиком. "
             L"Вкл: пачка раскрывается списком («Запустить всю пачку» и аккаунты по одному). Рекомендуется, "
             L"если чаще запускаете отдельные аккаунты. «Начать умный запуск всех пачек» от настройки не зависит.");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 8, 251, 296, 15, IDC_NMODE, 0x0080, L"");      // текст по режиму ставит NmRefresh
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 268, 296, 24, IDC_NMHINT, 0x0082, L"");
-    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 294, 296, 38, IDC_AFFN, 0x0082, AFF_WARN);
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 160, 162, 144, 15, IDC_KSET, 0x0080, L"Переключение после F12...");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 160, 179, 144, 15, IDC_GFXT, 0x0080, L"Шаблоны графики...");
-    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 196, 337, 54, 15, IDOK, 0x0080, L"Сохранить");
-    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 254, 337, 54, 15, IDCANCEL, 0x0080, L"Отмена");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 236, 122, 252, 15, IDC_NMODE, 0x0080, L"");      // текст по режиму ставит NmRefresh
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 140, 252, 34, IDC_NMHINT, 0x0082, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 180, 252, 48, IDC_AFFN, 0x0082, AFF_WARN);
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 380, 272, 52, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 436, 272, 52, 15, IDCANCEL, 0x0080, L"Отмена");
     SetForegroundWindow(owner);
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, DlgProc,
                             reinterpret_cast<LPARAM>(&ctx));
@@ -7995,6 +8198,7 @@ static void KillAllGamesCmd() {
     const int n = KillAllGamePids(&failed);
     g_trkN = 0;
     g_rcN = 0;
+    PendClear();
     if (g_sess != 1) KillTimer(g_hwnd, TIMER_TRK);
     InfoHide();                                       // оверлей держит дескриптор убитого процесса
     InfoRefresh(GetForegroundWindow(), true);         // режимы «всегда» показывают его снова
