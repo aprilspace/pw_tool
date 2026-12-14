@@ -1,8 +1,8 @@
 // main.cpp — трей-программа для elementclient.exe
 //   * F12 — завершает процесс активного окна (освобождает ОЗУ сразу)
 //   * Alt+Ё (можно сменить в трее) — следующее окно игры по кругу в порядке запуска
-//   * F11 — переключает графику: userdata\SystemSettings.ini подменяется шаблоном
-//           SystemSettings_minimal.ini или SystemSettings_usual.ini (лежат рядом)
+//   * F11 — переключает графику: в userdata\SystemSettings.ini переносятся настройки графики из шаблона
+//           SystemSettings_minimal.ini или SystemSettings_usual.ini (видеокарта, звук и интерфейс не меняются)
 //   * раскидывает процессы elementclient.exe по ядрам
 //   * иконка в трее; меню: «Раскидывание по ядрам» (по умолчанию выкл),
 //     «Убийство по F12» (вкл), «Переключение графики по F11» (вкл),
@@ -1046,35 +1046,434 @@ static void RearmHook() {
     g_hook = nh;
 }
 
-// ---------- переключение графики (F11) ----------
-// Читаем файлы кусками по 512 байт на стеке: ни кучи, ни больших буферов.
-// 1 — файлы совпадают, 0 — различаются, -1 — хотя бы один не удалось прочитать.
-static int CompareFiles(const wchar_t* a, const wchar_t* b) {
-    HANDLE ha = CreateFileW(a, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (ha == INVALID_HANDLE_VALUE) return -1;
-    HANDLE hb = CreateFileW(b, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hb == INVALID_HANDLE_VALUE) { CloseHandle(ha); return -1; }
-    int res = 1;
-    char x[512], y[512];
-    for (;;) {
-        DWORD nx = 0, ny = 0;
-        if (!ReadFile(ha, x, sizeof(x), &nx, NULL) || !ReadFile(hb, y, sizeof(y), &ny, NULL)) { res = -1; break; }
-        if (nx != ny) { res = 0; break; }
-        if (nx == 0) break;                       // оба файла закончились одновременно
-        for (DWORD i = 0; i < nx; ++i)
-            if (x[i] != y[i]) { res = 0; break; }
-        if (!res) break;
-    }
-    CloseHandle(ha);
-    CloseHandle(hb);
-    return res;
+static bool Cat(wchar_t* dst, int cap, const wchar_t* s);   // определена ниже
+
+// >>> INI (чистая логика без Win32: настройки игры в тексте ini и таблица параметров редактора; проверяется test_queue.cpp)
+#define INI_CAP 8192                 // файлы настроек ~1,8 КБ; больше INI_CAP-1 байт — считаем нечитаемым
+
+static char IniLow(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+static bool IniEqA(const char* a, int an, const char* z) {        // кусок длиной an равен строке z (без учёта регистра)
+    int i = 0;
+    for (; i < an && z[i]; ++i) if (IniLow(a[i]) != IniLow(z[i])) return false;
+    return i == an && !z[i];
 }
+static int IniLen(const char* s) { int n = 0; while (s[n]) ++n; return n; }
+
+struct IniLine { int sec, secN, key, keyN, val, valN, next; bool isSec; };   // смещения в тексте
+// Разбирает строку с позиции pos. keyN = 0 — не «ключ = значение». sec/secN переносятся от строки к строке.
+static bool IniNext(const char* b, int n, int pos, IniLine* l) {
+    if (pos >= n) return false;
+    if (pos == 0 && n >= 3 && (unsigned char)b[0] == 0xEF && (unsigned char)b[1] == 0xBB && (unsigned char)b[2] == 0xBF) pos = 3;
+    int e = pos;
+    while (e < n && b[e] != '\n') ++e;
+    l->next = e < n ? e + 1 : n;
+    l->key = l->keyN = l->val = l->valN = 0;
+    l->isSec = false;
+    int a = pos, z = e;
+    while (a < z && (b[a] == ' ' || b[a] == '\t')) ++a;
+    while (z > a && (b[z - 1] == '\r' || b[z - 1] == ' ' || b[z - 1] == '\t')) --z;
+    if (a >= z || b[a] == ';') return true;
+    if (b[a] == '[') {
+        int c = a + 1;
+        while (c < z && b[c] != ']') ++c;
+        l->sec = a + 1; l->secN = c - a - 1; l->isSec = true;
+        return true;
+    }
+    int q = a;
+    while (q < z && b[q] != '=') ++q;
+    if (q >= z) return true;
+    int k = q;
+    while (k > a && (b[k - 1] == ' ' || b[k - 1] == '\t')) --k;
+    int v = q + 1;
+    while (v < z && (b[v] == ' ' || b[v] == '\t')) ++v;
+    l->key = a; l->keyN = k - a; l->val = v; l->valN = z - v;
+    return true;
+}
+
+static bool IniFind(const char* b, int n, const char* sec, const char* key, int* val, int* valN) {
+    IniLine l;
+    l.sec = 0; l.secN = 0;
+    for (int p = 0; IniNext(b, n, p, &l); p = l.next)
+        if (l.keyN && IniEqA(b + l.sec, l.secN, sec) && IniEqA(b + l.key, l.keyN, key)) { *val = l.val; *valN = l.valN; return true; }
+    return false;
+}
+
+// Заменяет кусок [at, at+del) на ins (длиной insN); false — не помещается
+static bool IniSplice(char* b, int* n, int cap, int at, int del, const char* ins, int insN) {
+    const int nn = *n - del + insN;
+    if (at < 0 || del < 0 || at + del > *n || nn >= cap) return false;
+    if (insN > del) for (int i = *n - 1; i >= at + del; --i) b[i + insN - del] = b[i];
+    else for (int i = at + del; i < *n; ++i) b[i + insN - del] = b[i];
+    for (int i = 0; i < insN; ++i) b[at + i] = ins[i];
+    *n = nn;
+    return true;
+}
+
+// Ставит значение; нет ключа — дописывает в конец раздела; нет раздела — создаёт раздел в конце
+static bool IniSet(char* b, int* n, int cap, const char* sec, const char* key, const char* v, int vn) {
+    int at, len;
+    if (IniFind(b, *n, sec, key, &at, &len)) return IniSplice(b, n, cap, at, len, v, vn);
+    IniLine l;
+    l.sec = 0; l.secN = 0;
+    int after = -1;
+    for (int p = 0; IniNext(b, *n, p, &l); p = l.next)
+        if ((l.keyN || l.isSec) && IniEqA(b + l.sec, l.secN, sec)) after = l.next;
+    char line[200];
+    int k = 0;
+    const int kn = IniLen(key), sn = IniLen(sec);
+    if (kn + vn + sn + 16 > (int)sizeof(line)) return false;
+    const bool needNl = (after < 0 ? *n : after) > 0 && b[(after < 0 ? *n : after) - 1] != '\n';
+    if (needNl) { line[k++] = '\r'; line[k++] = '\n'; }
+    if (after < 0) {
+        line[k++] = '[';
+        for (int i = 0; i < sn; ++i) line[k++] = sec[i];
+        line[k++] = ']'; line[k++] = '\r'; line[k++] = '\n';
+    }
+    for (int i = 0; i < kn; ++i) line[k++] = key[i];
+    line[k++] = ' '; line[k++] = '='; line[k++] = ' ';
+    for (int i = 0; i < vn; ++i) line[k++] = v[i];
+    line[k++] = '\r'; line[k++] = '\n';
+    return IniSplice(b, n, cap, after < 0 ? *n : after, 0, line, k);
+}
+
+// Настройки, которые входят в шаблон графики: [Video], [Optimize], [Comeback]. Звук, интерфейс и видеокарта ([Info], [Audio],
+// [UI], [VoiceChat], качество звука и масштаб интерфейса) при переключении не меняются и не сравниваются.
+static bool IniSwitched(const char* sec, int secN, const char* key, int keyN) {
+    if (IniEqA(sec, secN, "Video")) return !IniEqA(key, keyN, "SoundQuality");
+    if (IniEqA(sec, secN, "Comeback")) return !IniEqA(key, keyN, "UIScale");
+    return IniEqA(sec, secN, "Optimize");
+}
+
+// Длина числа без незначащих нулей дробной части («75.000000» = «75»); не число — длина как есть
+static int IniNumLen(const char* s, int n) {
+    int i = (n > 0 && s[0] == '-') ? 1 : 0, digits = 0, dot = -1;
+    for (; i < n; ++i) {
+        if (s[i] >= '0' && s[i] <= '9') ++digits;
+        else if (s[i] == '.' && dot < 0) dot = i;
+        else return n;
+    }
+    if (!digits || dot < 1 || s[dot - 1] < '0') return n;
+    while (n > dot + 1 && s[n - 1] == '0') --n;
+    return n == dot + 1 ? dot : n;
+}
+static bool IniValEq(const char* a, int an, const char* b, int bn) {
+    an = IniNumLen(a, an); bn = IniNumLen(b, bn);
+    if (an != bn) return false;
+    for (int i = 0; i < an; ++i) if (IniLow(a[i]) != IniLow(b[i])) return false;
+    return true;
+}
+
+// Копирует в s нули-терминированные имя раздела и ключ строки; false — слишком длинные
+static bool IniNames(const char* b, const IniLine& l, char* sec, char* key) {
+    if (l.secN >= 32 || l.keyN >= 64) return false;
+    for (int i = 0; i < l.secN; ++i) sec[i] = b[l.sec + i];
+    sec[l.secN] = 0;
+    for (int i = 0; i < l.keyN; ++i) key[i] = b[l.key + i];
+    key[l.keyN] = 0;
+    return true;
+}
+
+// Все настройки шаблона tpl есть в game с теми же значениями (и их хотя бы одна)
+static bool IniSameGfx(const char* game, int gn, const char* tpl, int tn) {
+    IniLine l;
+    l.sec = 0; l.secN = 0;
+    int cnt = 0;
+    char sec[32], key[64];
+    for (int p = 0; IniNext(tpl, tn, p, &l); p = l.next) {
+        if (!l.keyN || !IniSwitched(tpl + l.sec, l.secN, tpl + l.key, l.keyN)) continue;
+        int at, len;
+        if (!IniNames(tpl, l, sec, key) || !IniFind(game, gn, sec, key, &at, &len)) return false;
+        if (!IniValEq(game + at, len, tpl + l.val, l.valN)) return false;
+        ++cnt;
+    }
+    return cnt > 0;
+}
+
+// Переносит настройки графики из tpl в dst; остальное в dst не трогает. false — переносить нечего или не помещается
+static bool IniMergeGfx(char* dst, int* dn, int cap, const char* tpl, int tn) {
+    IniLine l;
+    l.sec = 0; l.secN = 0;
+    int cnt = 0;
+    char sec[32], key[64];
+    for (int p = 0; IniNext(tpl, tn, p, &l); p = l.next) {
+        if (!l.keyN || !IniSwitched(tpl + l.sec, l.secN, tpl + l.key, l.keyN) || !IniNames(tpl, l, sec, key)) continue;
+        int at, len;
+        ++cnt;
+        if (IniFind(dst, *dn, sec, key, &at, &len) && IniValEq(dst + at, len, tpl + l.val, l.valN)) continue;
+        if (!IniSet(dst, dn, cap, sec, key, tpl + l.val, l.valN)) return false;
+    }
+    return cnt > 0;
+}
+
+// ---- таблица параметров редактора ----
+#define GP_VIDEO 0
+#define GP_OPT   1
+#define GP_FUNC  2
+#define GP_SOUND 3
+#define GP_UI    4
+#define GP_PAGES 5
+#define K_SW     0       // переключатель 0/1
+#define K_SL     1       // ползунок
+#define K_SLI    2       // ползунок, у которого слева большее число (0 в файле — лучшее качество)
+#define K_CH     3       // выбор из списка (значение = номер варианта)
+#define K_RES    4       // размер окна: RenderWid и RenderHei
+#define K_RO     5       // только просмотр
+#define F_INT    0       // целое
+#define F_FLT    1       // целое в виде «75.000000»
+#define F_PCT    2       // доля: «1.000000» показывается как 100 %
+
+struct GParam {
+    unsigned char page, kind, fmt, guess;            // guess = 1: назначение или диапазон — по названию ключа, не проверено
+    const char* sec; const char* key;
+    short mn, mx, step;
+    const wchar_t* name; const wchar_t* opts; const wchar_t* desc;
+};
+
+#define V_ "Video"
+#define O_ "Optimize"
+#define C_ "Comeback"
+#define A_ "Audio"
+#define U_ "UI"
+#define H_ "VoiceChat"
+#define ON_(pg, s, k, g, nm, ds) { pg, K_SW, F_INT, g, s, k, 0, 1, 1, nm, L"", ds }
+static const GParam GPARAMS[] = {
+    // ----- видео -----
+    { GP_VIDEO, K_SL, F_INT, 1, V_, "Level", 0, 4, 1, L"Общее качество", L"", L"Верхний ползунок «Качество» в настройках игры: общий уровень графики. Чем больше, тем красивее и тяжелее." },
+    { GP_VIDEO, K_RES, F_INT, 0, V_, "RenderWid", 0, 0, 1, L"Размер изображения", L"", L"Разрешение окна игры. Меньше — легче для видеокарты и меньше окно на экране." },
+    { GP_VIDEO, K_CH, F_INT, 0, V_, "FullScreen", 0, 1, 1, L"Режим окна", L"В окне|Весь экран", L"«В окне» нужно для нескольких клиентов: полный экран мешает переключаться между окнами." },
+    { GP_VIDEO, K_SW, F_INT, 0, V_, "WideScreen", 0, 1, 1, L"HD 16:9", L"", L"Широкоформатное изображение под экран 16:9." },
+    { GP_VIDEO, K_SW, F_INT, 0, V_, "ScaleUI", 0, 1, 1, L"Масштаб", L"", L"Галочка «Масштаб» в строке «Дисплей»: растягивает интерфейс под размер изображения." },
+    { GP_VIDEO, K_SL, F_INT, 1, V_, "Gamma", 0, 100, 5, L"Яркость", L"", L"Ползунок «Яркость». На скорость почти не влияет. Диапазон значений не проверен." },
+    { GP_VIDEO, K_SLI, F_INT, 0, V_, "TexDetail", 0, 2, 1, L"Текстуры", L"", L"Чёткость поверхностей. Вправо — качественнее (в файле это 0). Низкое качество экономит память." },
+    { GP_VIDEO, K_SL, F_INT, 0, V_, "Sight", 0, 4, 1, L"Дистанция", L"", L"Дальность прорисовки мира. Сильно влияет на память и процессор." },
+    { GP_VIDEO, K_SL, F_INT, 0, V_, "WaterEffect", 0, 2, 1, L"Вода", L"", L"Качество воды: от простой поверхности до волн." },
+    { GP_VIDEO, K_CH, F_INT, 1, V_, "AdvancedWaterUD", 0, 1, 1, L"Отражения", L"Закрыть|Открыть", L"Отражения на воде. Заметно нагружают видеокарту." },
+    { GP_VIDEO, K_SL, F_INT, 0, V_, "TreeDetail", 0, 4, 1, L"Деревья", L"", L"Детализация деревьев. Меньше — быстрее в лесах и городах." },
+    { GP_VIDEO, K_SL, F_INT, 0, V_, "GrassDetail", 0, 4, 1, L"Растения", L"", L"Количество травы и мелких растений." },
+    { GP_VIDEO, K_SL, F_INT, 0, V_, "CloudDetail", 0, 4, 1, L"Облака", L"", L"Детализация облаков." },
+    { GP_VIDEO, K_CH, F_INT, 0, V_, "SimpleTerrain", 0, 1, 1, L"Местность", L"Подробная|Простая", L"Простая местность быстрее: меньше деталей рельефа." },
+    { GP_VIDEO, K_SW, F_INT, 0, V_, "Shadow", 0, 1, 1, L"Тени", L"", L"Тени персонажей и объектов. Дорогой эффект, на слабом ПК лучше выключить." },
+    ON_(GP_VIDEO, V_, "FullGlow", 1, L"Дин. свет", L"Свечение и динамическое освещение. Нагружает видеокарту."),
+    ON_(GP_VIDEO, V_, "SpaceWarp", 0, L"Искажения", L"Искажение пространства от умений и эффектов."),
+    ON_(GP_VIDEO, V_, "SunFlare", 0, L"Блики", L"Солнечные блики на экране."),
+    ON_(GP_VIDEO, V_, "MipMapBias", 1, L"Чёткость", L"Более резкие текстуры вдали."),
+    ON_(GP_VIDEO, V_, "VerticalSync", 0, L"Вертикальная синхронизация", L"Ограничивает кадры частотой экрана: нет разрывов картинки и меньше греется ПК, но возможна задержка."),
+    // ----- оптимизация -----
+    ON_(GP_OPT, O_, "AutoModelSimplify", 0, L"Автоматическая оптимизация", L"Игра сама упрощает модели, когда кадров не хватает."),
+    { GP_OPT, K_CH, F_INT, 0, O_, "SimplifyMode", 0, 4, 1, L"Как показывать игроков", L"Шаблон по умолчанию|Скрытие лица|Простой шаблон|Только важные|Только свои шаблоны", L"Переключатель на вкладке «Шаблон» окна «Оптимизация». «Только важные» — самый лёгкий вариант в толпе." },
+    ON_(GP_OPT, O_, "ExcludeHost", 0, L"Настройки не влияют на вас", L"Ваш персонаж и его эффекты видны полностью, даже если у остальных они скрыты."),
+    ON_(GP_OPT, O_, "HidePlayerCast", 0, L"Скрыть проклятия: игроки", L"Не показывать эффект произнесения умения у игроков."),
+    ON_(GP_OPT, O_, "HideNPCCast", 0, L"Скрыть проклятия: NPC", L"Не показывать эффект произнесения умения у монстров и NPC."),
+    ON_(GP_OPT, O_, "HidePlayerAttack", 0, L"Скрыть атаки: игроки", L"Не показывать эффекты атак игроков."),
+    ON_(GP_OPT, O_, "HideNPCAttack", 0, L"Скрыть атаки: NPC", L"Не показывать эффекты атак монстров и NPC."),
+    ON_(GP_OPT, O_, "HidePlayerFly", 0, L"Скрыть эффект полёта: игроки", L"Не показывать эффекты полёта игроков."),
+    ON_(GP_OPT, O_, "HideNPCFly", 0, L"Скрыть эффект полёта: NPC", L"Не показывать эффекты полёта монстров и NPC."),
+    ON_(GP_OPT, O_, "HidePlayerHit", 0, L"Скрыть удары: игроки", L"Не показывать эффекты попаданий по игрокам."),
+    ON_(GP_OPT, O_, "HideNPCHit", 0, L"Скрыть удары: NPC", L"Не показывать эффекты попаданий по монстрам и NPC."),
+    ON_(GP_OPT, O_, "HidePlayerState", 0, L"Скрыть состояния: игроки", L"Не показывать эффекты баффов и дебаффов на игроках."),
+    ON_(GP_OPT, O_, "HideNPCState", 0, L"Скрыть состояния: NPC", L"Не показывать эффекты баффов и дебаффов на монстрах и NPC."),
+    ON_(GP_OPT, O_, "HideWeaponStone", 0, L"Скрыть инкрустацию оружия", L"Не показывать свечение камней в оружии."),
+    ON_(GP_OPT, O_, "HideArmorStone", 0, L"Скрыть инкрустацию брони", L"Не показывать свечение камней в броне."),
+    ON_(GP_OPT, O_, "HideSuite", 0, L"Скрыть эффект комплекта", L"Не показывать эффект полного комплекта одежды."),
+    ON_(GP_OPT, O_, "HideFace", 1, L"Скрыть лица", L"Служебный ключ режима «Скрытие лица»: упрощает лица персонажей."),
+    ON_(GP_OPT, O_, "HideEquipment", 1, L"Скрыть снаряжение", L"Не прорисовывать снаряжение других персонажей."),
+    ON_(GP_OPT, O_, "HideCustomize", 1, L"Скрыть чужую внешность", L"Не показывать настройки внешности других персонажей."),
+    ON_(GP_OPT, O_, "UseSimpleModel", 1, L"Простые модели", L"Служебный ключ режима «Простой шаблон»: упрощённые модели персонажей."),
+    ON_(GP_OPT, O_, "ImportantMode", 1, L"Режим важных игроков", L"Служебный ключ режима «Только важные игроки»."),
+    { GP_OPT, K_RO, F_INT, 1, O_, "ImportantFlags", 0, 0, 1, L"Кто считается важным", L"", L"Служебное число (набор признаков), его меняет сама игра. Изменить можно только в Блокноте." },
+    // ----- функции Comeback -----
+    ON_(GP_FUNC, C_, "RenderNoFocus", 0, L"Разморозка окна", L"Окно продолжает рисоваться, когда оно не активно. С несколькими окнами заметно нагружает ПК."),
+    ON_(GP_FUNC, C_, "ShowPlayerTargetHP", 0, L"ХП персонажей", L"Показывать здоровье выбранного персонажа."),
+    ON_(GP_FUNC, C_, "ShowPlayerTargetOfTargetHP", 0, L"ХП таргет цели", L"Показывать здоровье цели вашей цели."),
+    ON_(GP_FUNC, C_, "EnableNoZoom", 0, L"Бесконечный зум", L"Камеру можно отдалять без обычного ограничения."),
+    ON_(GP_FUNC, C_, "HideElfOrSpriteRender", 0, L"Отключить джиннов", L"Не показывать джиннов."),
+    ON_(GP_FUNC, C_, "HideTreeRender", 0, L"Отключить деревья", L"Не рисовать деревья."),
+    ON_(GP_FUNC, C_, "HideGrassRender", 0, L"Отключить траву", L"Не рисовать траву."),
+    ON_(GP_FUNC, C_, "HideQuestLightRender", 0, L"Отключить подсветку мобов и ресурсов", L"Убирает подсветку заданий над монстрами и ресурсами."),
+    ON_(GP_FUNC, C_, "EnableDarkProfImgWhenTeamMemberExceedDist", 0, L"Индикация расстояния в отряде", L"Затемнять значок члена отряда, когда он дальше заданного расстояния."),
+    { GP_FUNC, K_SL, F_FLT, 1, C_, "MaxTeamMemberDistLightProfImg", 0, 200, 5, L"Расстояние для индикации", L"", L"С какого расстояния значок члена отряда темнеет. Диапазон не проверен." },
+    ON_(GP_FUNC, C_, "HidePetRender", 0, L"Скрыть питомцев", L"Не показывать питомцев."),
+    ON_(GP_FUNC, C_, "SaveAutoHPMP", 1, L"Сохранение сферы алхимика", L"Запоминает включённую сферу алхимика (авто HP/MP)."),
+    ON_(GP_FUNC, C_, "HideFashionWeaponRender", 0, L"Скрыть стили оружия других", L"Не показывать стили оружия других игроков."),
+    ON_(GP_FUNC, C_, "HideSelfFashionWeapon", 0, L"Скрыть свой стиль оружия", L"Не показывать стиль оружия своего персонажа."),
+    ON_(GP_FUNC, C_, "HideSelfWings", 0, L"Отключить свой полёт", L"Не показывать крылья и средство полёта своего персонажа."),
+    ON_(GP_FUNC, C_, "HideOtherWings", 0, L"Отключить полёт других", L"Не показывать крылья и средства полёта других игроков."),
+    ON_(GP_FUNC, C_, "SaveFlyHeight", 0, L"Запоминать высоту полёта", L"Помнить последнюю высоту полёта."),
+    ON_(GP_FUNC, C_, "HideCats", 0, L"Отключить котов", L"Не показывать котов."),
+    { GP_FUNC, K_SL, F_FLT, 1, C_, "NameRenderDist", 0, 200, 5, L"Дальность прорисовки ников", L"", L"Ползунок «Расстояние» для ников: 0 — крайнее левое положение. Диапазон не проверен." },
+    ON_(GP_FUNC, C_, "TeammainLockDragDrop", 1, L"Закрепить окно отряда", L"Запрещает перетаскивать окно отряда мышью."),
+    { GP_FUNC, K_CH, F_INT, 1, C_, "ItemIconMode", 0, 2, 1, L"Иконки предметов", L"По полу|Мужские|Женские", L"Какие картинки предметов показывать в инвентаре." },
+    ON_(GP_FUNC, C_, "AutoAttackAfterSkillCast", 1, L"Автоатака после умения", L"После применения умения персонаж продолжает обычную атаку."),
+    // ----- звук (не переключается вместе с графикой) -----
+    { GP_SOUND, K_SL, F_INT, 0, A_, "MusicVol", 0, 100, 5, L"Музыка", L"", L"Громкость музыки." },
+    { GP_SOUND, K_SL, F_INT, 0, A_, "SoundVol", 0, 100, 5, L"Эффекты", L"", L"Громкость звуков игры." },
+    { GP_SOUND, K_SL, F_INT, 0, V_, "SoundQuality", 0, 2, 1, L"Качество звука", L"", L"Ползунок «Качество» в блоке звука. Вправо — лучше." },
+    { GP_SOUND, K_SL, F_INT, 1, H_, "BroadcastMode", 0, 2, 1, L"Голосовой чат: режим", L"", L"Режим передачи голоса." },
+    { GP_SOUND, K_RO, F_INT, 1, H_, "RecorderDevice", 0, 0, 1, L"Микрофон", L"", L"Устройство записи для голосового чата. Изменить можно только в Блокноте." },
+    { GP_SOUND, K_RO, F_INT, 1, H_, "PlaybackDevice", 0, 0, 1, L"Устройство вывода", L"", L"Устройство воспроизведения голосового чата. Изменить можно только в Блокноте." },
+    { GP_SOUND, K_SL, F_PCT, 1, H_, "RecorderVolume", 0, 200, 10, L"Громкость микрофона, %", L"", L"Усиление микрофона в голосовом чате. 100 — без изменений." },
+    { GP_SOUND, K_SL, F_PCT, 1, H_, "PlaybackVolume", 0, 200, 10, L"Громкость голосов, %", L"", L"Громкость чужих голосов. 100 — без изменений." },
+    ON_(GP_SOUND, H_, "VoiceAutoConnect", 1, L"Подключать голос сам", L"Подключаться к голосовому чату автоматически."),
+    // ----- интерфейс (не переключается вместе с графикой) -----
+    { GP_UI, K_CH, F_INT, 0, U_, "Theme", 0, 2, 1, L"Интерфейс", L"1.4.6+|1.5.3+|KMSH", L"Внешний вид интерфейса. После смены вернитесь к выбору персонажа и зайдите снова." },
+    { GP_UI, K_SL, F_INT, 1, C_, "UIScale", 0, 100, 5, L"Масштаб интерфейса", L"", L"Ползунок «Масштаб интерфейса» на вкладке «Интерфейс». Диапазон не проверен." },
+    ON_(GP_UI, U_, "SkipSelectTransmitMap", 1, L"Без карты при телепорте", L"Не открывать выбор точки на карте при телепортации."),
+};
+#define GP_COUNT ((int)(sizeof(GPARAMS) / sizeof(GPARAMS[0])))
+
+static const short GP_RES[][2] = { {800,600}, {1024,768}, {1152,864}, {1280,720}, {1280,800}, {1280,1024}, {1366,768},
+                                   {1440,900}, {1600,900}, {1680,1050}, {1920,1080} };
+#define GP_RES_N ((int)(sizeof(GP_RES) / sizeof(GP_RES[0])))
+
+// Номера параметров вкладки page; возвращает число
+static int GpPage(int page, int* out) {
+    int n = 0;
+    for (int i = 0; i < GP_COUNT; ++i) if (GPARAMS[i].page == page) out[n++] = i;
+    return n;
+}
+
+// Число из значения: «12», «-1», «75.000000»; F_PCT — в сотых. false — не число
+static bool GpParse(const char* s, int n, int fmt, int* v) {
+    int i = 0, sign = 1;
+    long long r = 0;
+    if (n > 0 && s[0] == '-') { sign = -1; i = 1; }
+    const int start = i;
+    for (; i < n && s[i] >= '0' && s[i] <= '9'; ++i) { r = r * 10 + (s[i] - '0'); if (r > 2147483647LL) return false; }
+    if (i == start) return false;
+    if (fmt == F_PCT) r *= 100;
+    if (i < n) {
+        if (s[i] != '.') return false;
+        ++i;
+        for (int d = 0; i < n; ++i, ++d) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            if (fmt == F_PCT && d < 2) r += (s[i] - '0') * (d == 0 ? 10 : 1);
+        }
+    }
+    if (r > 2147483647LL) return false;
+    *v = sign * (int)r;
+    return true;
+}
+
+static int GpNum(char* out, int v) {                        // десятичное число, возвращает длину
+    char t[12];
+    int k = 0, n = 0;
+    unsigned u = v < 0 ? (unsigned)(-(v + 1)) + 1u : (unsigned)v;
+    do { t[k++] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) out[n++] = '-';
+    while (k) out[n++] = t[--k];
+    return n;
+}
+
+static int GpFormat(char* out, int fmt, int v) {            // out не меньше 24 байт
+    if (fmt == F_PCT) {
+        if (v < 0) v = 0;
+        int n = GpNum(out, v / 100);
+        out[n++] = '.'; out[n++] = (char)('0' + v / 10 % 10); out[n++] = (char)('0' + v % 10);
+        for (int i = 0; i < 4; ++i) out[n++] = '0';
+        return n;
+    }
+    int n = GpNum(out, v);
+    if (fmt == F_FLT) { out[n++] = '.'; for (int i = 0; i < 6; ++i) out[n++] = '0'; }
+    return n;
+}
+
+static bool GpGet(const GParam& p, const char* key, const char* b, int n, int* v) {
+    int at, len;
+    return IniFind(b, n, p.sec, key, &at, &len) && GpParse(b + at, len, p.fmt, v);
+}
+
+static bool GpPut(const GParam& p, const char* key, char* b, int* n, int cap, int v) {
+    char t[24];
+    const int len = GpFormat(t, p.fmt, v);
+    return IniSet(b, n, cap, p.sec, key, t, len);
+}
+
+// Текущий размер из списка; -1 — своего размера в списке нет или ключей нет
+static int GpResIndex(int w, int h) {
+    for (int i = 0; i < GP_RES_N; ++i) if (GP_RES[i][0] == w && GP_RES[i][1] == h) return i;
+    return -1;
+}
+
+// Значение ползунка по положению x на дорожке шириной w (для K_SLI шкала перевёрнута), с учётом шага и границ
+static int GpSlide(const GParam& p, int x, int w) {
+    if (w < 1) w = 1;
+    if (x < 0) x = 0;
+    if (x > w) x = w;
+    const int steps = (p.mx - p.mn) / (p.step > 0 ? p.step : 1);
+    int k = (x * steps + w / 2) / w;
+    if (p.kind == K_SLI) k = steps - k;
+    return p.mn + k * p.step;
+}
+
+// Положение ручки 0..w для значения v (значение вне диапазона прижимается к краю, в файле не меняется)
+static int GpKnob(const GParam& p, int v, int w) {
+    if (v < p.mn) v = p.mn;
+    if (v > p.mx) v = p.mx;
+    int x = p.mx > p.mn ? (int)((long long)(v - p.mn) * w / (p.mx - p.mn)) : 0;
+    return p.kind == K_SLI ? w - x : x;
+}
+
+// Вариант номер idx из «a|b|c»; false — нет такого
+static bool GpOpt(const wchar_t* opts, int idx, wchar_t* out, int cap) {
+    out[0] = 0;
+    if (idx < 0) return false;
+    for (; idx > 0; --idx) {
+        while (*opts && *opts != L'|') ++opts;
+        if (!*opts) return false;
+        ++opts;
+    }
+    int k = 0;
+    while (*opts && *opts != L'|' && k < cap - 1) out[k++] = *opts++;
+    out[k] = 0;
+    return k > 0;
+}
+// <<< INI
+
+// ---------- переключение графики (F11) ----------
+// >>> GFX (файлы настроек графики; проверяется test_queue.cpp на поддельной файловой системе)
+static char g_ib1[INI_CAP], g_ib2[INI_CAP];          // статические: в простое только прочитанные страницы, потом обрезаются
 
 static bool IsDir(const wchar_t* p) {
     DWORD a = GetFileAttributesW(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+// Читает файл целиком; -1 — нет, не читается или не помещается в INI_CAP-1
+static int ReadSmall(const wchar_t* path, char* buf) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int n = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf + n, (DWORD)(INI_CAP - n), &got, NULL)) { n = -1; break; }
+        if (!got) break;
+        n += (int)got;
+        if (n >= INI_CAP) { n = -1; break; }
+    }
+    CloseHandle(h);
+    return n;
+}
+
+// Записывает файл через временный (при сбое прежний остаётся цел); «только чтение» снимается и возвращается
+static bool WriteAtomic(const wchar_t* path, const char* data, int len) {
+    wchar_t tmp[MAX_PATH + 8];
+    CopyStr(tmp, path, MAX_PATH);
+    if (!Cat(tmp, MAX_PATH + 8, L".tmp")) return false;
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(h, data, (DWORD)len, &w, NULL) && w == (DWORD)len;
+    CloseHandle(h);
+    if (ok) {
+        const DWORD at = GetFileAttributesW(path);
+        const bool ro = (at != INVALID_FILE_ATTRIBUTES) && (at & FILE_ATTRIBUTE_READONLY);
+        if (ro) SetFileAttributesW(path, at & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+        if (ro) SetFileAttributesW(path, at);
+    }
+    if (!ok) DeleteFileW(tmp);
+    return ok;
 }
 
 // Создаёт файл, только если его нет (существующие шаблоны пользователя не трогаем).
@@ -1098,64 +1497,50 @@ static bool EnsureTemplates(const wchar_t* dir) {
     return ok;
 }
 
-// Копирует шаблон поверх рабочего файла; если файл «только для чтения» — снимает флаг
-// на время копирования и возвращает обратно.
-static bool CopyOver(const wchar_t* src, const wchar_t* dst) {
-    DWORD at = GetFileAttributesW(dst);
-    bool ro = (at != INVALID_FILE_ATTRIBUTES) && (at & FILE_ATTRIBUTE_READONLY);
-    if (ro) SetFileAttributesW(dst, at & ~(DWORD)FILE_ATTRIBUTE_READONLY);
-    BOOL ok = CopyFileW(src, dst, FALSE);
-    if (ro) SetFileAttributesW(dst, at);
-    return ok != 0;
-}
-
-// Совпадает ли файл со встроенным набором байт: 1 — да, 0 — нет, -1 — файла нет или не читается
-static int FileIsData(const wchar_t* path, const char* data, DWORD len) {
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    char x[512];
-    DWORD off = 0;
-    int res = -2;
-    while (res == -2) {
-        DWORD n = 0;
-        if (!ReadFile(h, x, sizeof(x), &n, NULL)) res = -1;
-        else if (n == 0) res = (off == len) ? 1 : 0;
-        else if (n > len - off) res = 0;
-        else {
-            for (DWORD i = 0; i < n; ++i) if (x[i] != data[off + i]) { res = 0; break; }
-            off += n;
-        }
-    }
-    CloseHandle(h);
-    return res;
-}
-
+// Отличаются ли настройки графики шаблона на диске от встроенного: 1 — стандартный, 0 — изменён, -1 — не читается
 static int TemplateState(const wchar_t* dir, bool minimal) {
     wchar_t p[MAX_PATH];
     if (!MakePath(p, dir, minimal ? F_MIN : F_USUAL)) return -1;
-    return minimal ? FileIsData(p, INI_MIN, sizeof(INI_MIN) - 1) : FileIsData(p, INI_USUAL, sizeof(INI_USUAL) - 1);
+    const int n = ReadSmall(p, g_ib1);
+    if (n < 0) return -1;
+    const char* d = minimal ? INI_MIN : INI_USUAL;
+    const int dn = minimal ? (int)(sizeof(INI_MIN) - 1) : (int)(sizeof(INI_USUAL) - 1);
+    return IniSameGfx(g_ib1, n, d, dn) && IniSameGfx(d, dn, g_ib1, n) ? 1 : 0;
 }
 
-// Заменяет шаблон встроенным: сначала временный файл, потом подмена, чтобы при сбое прежний шаблон остался цел
+// Заменяет шаблон встроенным
 static bool ResetTemplate(const wchar_t* dir, bool minimal) {
-    wchar_t p[MAX_PATH], tmp[MAX_PATH];
-    if (!MakePath(p, dir, minimal ? F_MIN : F_USUAL) || !MakePath(tmp, dir, minimal ? F_MIN L".tmp" : F_USUAL L".tmp")) return false;
-    const char* data = minimal ? INI_MIN : INI_USUAL;
-    const DWORD len = minimal ? (DWORD)(sizeof(INI_MIN) - 1) : (DWORD)(sizeof(INI_USUAL) - 1);
-    DeleteFileW(tmp);
-    if (!WriteIfMissing(tmp, data, len) || FileIsData(tmp, data, len) != 1) return false;
-    const DWORD at = GetFileAttributesW(p);
-    const bool ro = (at != INVALID_FILE_ATTRIBUTES) && (at & FILE_ATTRIBUTE_READONLY);
-    if (ro) SetFileAttributesW(p, at & ~(DWORD)FILE_ATTRIBUTE_READONLY);
-    const bool ok = MoveFileExW(tmp, p, MOVEFILE_REPLACE_EXISTING) != 0;
-    if (ro) SetFileAttributesW(p, at);
-    if (!ok) DeleteFileW(tmp);
-    return ok;
+    wchar_t p[MAX_PATH];
+    if (!MakePath(p, dir, minimal ? F_MIN : F_USUAL)) return false;
+    return WriteAtomic(p, minimal ? INI_MIN : INI_USUAL,
+                       minimal ? (int)(sizeof(INI_MIN) - 1) : (int)(sizeof(INI_USUAL) - 1));
 }
 
-// Какие настройки сейчас лежат в SystemSettings.ini. Эталон — шаблоны НА ДИСКЕ (пользователь может их менять);
-// отсутствующий шаблон создаётся из встроенного в exe.
+// «Взять из игры»: шаблон становится копией нынешнего файла игры
+static bool TemplateFromGame(const wchar_t* dir, bool minimal) {
+    wchar_t cur[MAX_PATH], p[MAX_PATH];
+    if (!MakePath(cur, dir, F_CUR) || !MakePath(p, dir, minimal ? F_MIN : F_USUAL)) return false;
+    const int n = ReadSmall(cur, g_ib1);
+    return n > 0 && WriteAtomic(p, g_ib1, n);
+}
+
+// Ставит графику из шаблона: в файле игры меняются только настройки графики; видеокарта, звук и интерфейс остаются.
+// Файла игры нет — копируется весь шаблон.
+static bool ApplyGfx(bool minimal) {
+    wchar_t cur[MAX_PATH], src[MAX_PATH];
+    if (!MakePath(cur, g_dir, F_CUR) || !MakePath(src, g_dir, minimal ? F_MIN : F_USUAL)) return false;
+    const int tn = ReadSmall(src, g_ib2);
+    if (tn <= 0) return false;
+    if (GetFileAttributesW(cur) == INVALID_FILE_ATTRIBUTES) {
+        const DWORD e = GetLastError();
+        return (e == ERROR_FILE_NOT_FOUND) && WriteAtomic(cur, g_ib2, tn);
+    }
+    int n = ReadSmall(cur, g_ib1);
+    return n > 0 && IniMergeGfx(g_ib1, &n, INI_CAP, g_ib2, tn) && WriteAtomic(cur, g_ib1, n);
+}
+
+// Какая графика сейчас в SystemSettings.ini: сравниваются только настройки графики (см. IniSwitched). Эталон — шаблоны
+// НА ДИСКЕ; отсутствующий шаблон создаётся из встроенного в exe.
 // 1 — минимальная, 2 — обычная, 3 — пользовательская (не совпала ни с одним), 0 — рабочего файла нет, -1 — не прочитался.
 static int ReadGfx() {
     wchar_t cur[MAX_PATH], t[MAX_PATH];
@@ -1165,11 +1550,13 @@ static int ReadGfx() {
         const DWORD e = GetLastError();
         return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 0 : -1;
     }
-    const int mn = MakePath(t, g_dir, F_MIN) ? CompareFiles(cur, t) : -1;
-    if (mn == 1) return 1;
-    const int us = MakePath(t, g_dir, F_USUAL) ? CompareFiles(cur, t) : -1;
-    if (us == 1) return 2;
-    return (mn == 0 && us == 0) ? 3 : -1;
+    const int n = ReadSmall(cur, g_ib1);
+    if (n < 0) return -1;
+    const int mn = MakePath(t, g_dir, F_MIN) ? ReadSmall(t, g_ib2) : -1;
+    if (mn >= 0 && IniSameGfx(g_ib1, n, g_ib2, mn)) return 1;
+    const int us = MakePath(t, g_dir, F_USUAL) ? ReadSmall(t, g_ib2) : -1;
+    if (us >= 0 && IniSameGfx(g_ib1, n, g_ib2, us)) return 2;
+    return (mn >= 0 && us >= 0) ? 3 : -1;
 }
 
 static int g_gfxKnown;          // последнее достоверное состояние (0 — ещё не было)
@@ -1211,6 +1598,8 @@ static void SyncTip() {
     RefreshTip();
     TrayNotify(NIM_MODIFY);
 }
+
+// <<< GFX
 
 // ---------- звук ----------
 // Короткий тон через звуковую подсистему Windows (waveOut): громкость и отключение звука в Windows на
@@ -1332,14 +1721,9 @@ static bool IsDarkNow();
 static void ShowToast(const wchar_t* text, UINT ms = 2500);
 
 static void ToggleGraphics() {
-    wchar_t cur[MAX_PATH], src[MAX_PATH];
-    int to = 1;
-    bool ok = false;
     EnsureTemplates(g_dir);                       // если шаблонов нет — создаём
-    if (MakePath(cur, g_dir, F_CUR)) {
-        to = (DetectGfx() == 1) ? 2 : 1;          // сейчас «минимум» -> обычная, иначе -> минимум
-        ok = MakePath(src, g_dir, (to == 1) ? F_MIN : F_USUAL) && CopyOver(src, cur);
-    }
+    const int to = (DetectGfx() == 1) ? 2 : 1;    // сейчас «минимум» -> обычная, иначе -> минимум
+    const bool ok = ApplyGfx(to == 1);
     if (ok) {
         RefreshTip();
         TrayNotify(NIM_MODIFY);
@@ -1365,8 +1749,7 @@ static void SetGfxOn(bool on) {
 static bool SetMinGraphics() {
     EnsureTemplates(g_dir);
     if (ReadGfx() == 1) return true;              // только по свежему чтению
-    wchar_t cur[MAX_PATH], src[MAX_PATH];
-    if (!MakePath(cur, g_dir, F_CUR) || !MakePath(src, g_dir, F_MIN) || !CopyOver(src, cur)) {
+    if (!ApplyGfx(true)) {
         LogMsg("launch: could not set minimal graphics");
         return false;
     }
@@ -7247,8 +7630,531 @@ static const wchar_t* KillModeHint(int k) {
           L"по кругу.";
 }
 
+// ---------- редактор настроек графики ----------
+// Правит один файл: шаблон «Минимальная» / «Обычная» (вкладки видео, оптимизация, функции) или файл игры (все вкладки).
+// Список параметров рисуется прямо в окне (без десятков элементов управления): в памяти только пока окно открыто.
+// В файле меняется только тот параметр, который вы трогали; остальные строки остаются как были.
+#define IDC_GE_TAB   910     // 910..914 — вкладки по номеру страницы
+#define IDC_GE_SB    920
+#define IDC_GE_HINT  921
+#define IDC_GE_UNDO  922
+#define IDC_GE_NOTE  923
+static char g_edBuf[INI_CAP], g_edOrig[INI_CAP], g_edDisk[INI_CAP];   // сейчас в окне / при открытии / на диске
+static int  g_edN, g_edOrigN, g_edDiskN;
+static char g_edNow[INI_CAP];          // свежее чтение файла: не изменился ли он снаружи
+
+struct GeCtx {
+    DarkCtx d;                       // первым: общие обработчики темы работают через CtxOf()
+    wchar_t path[MAX_PATH];
+    int target;                      // 0 «Минимальная», 1 «Обычная», 2 файл игры
+    int page, scroll, drag;          // drag — номер параметра, чей ползунок тянут (-1 — нет)
+    int rows[GP_COUNT], rowN;
+    RECT cv;                         // область списка, пиксели
+    int lineH, rowH;
+    HFONT font, bold;
+};
+
+static bool BufEq(const char* a, int an, const char* b, int bn) {
+    if (an != bn) return false;
+    for (int i = 0; i < an; ++i) if (a[i] != b[i]) return false;
+    return true;
+}
+static void BufCopy(char* d, int* dn, const char* s, int sn) {
+    for (int i = 0; i < sn; ++i) d[i] = s[i];
+    *dn = sn;
+}
+
+static bool OpenNotepad(HWND owner, const wchar_t* path) {
+    wchar_t sys[MAX_PATH], cmd[2 * MAX_PATH + 24];
+    const int C = 2 * MAX_PATH + 24;
+    const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    cmd[0] = 0;
+    if (n && n < MAX_PATH && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES &&
+        Cat(cmd, C, L"\"") && Cat(cmd, C, sys) && Cat(cmd, C, L"\\notepad.exe\" \"") && Cat(cmd, C, path) && Cat(cmd, C, L"\"")) {
+        g_lsi.cb = sizeof(g_lsi);
+        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &g_lsi, &g_lpi)) {
+            CloseHandle(g_lpi.hProcess);
+            CloseHandle(g_lpi.hThread);
+            return true;
+        }
+    }
+    ShowMsg(owner, L"Не удалось открыть файл в Блокноте.", MB_ICONERROR);
+    return false;
+}
+
+static int GeVisible(const GeCtx* c) {
+    const int v = c->rowH > 0 ? (c->cv.bottom - c->cv.top) / c->rowH : 1;
+    return v < 1 ? 1 : v;
+}
+
+static void GeInvalidate(HWND d, const GeCtx* c) { InvalidateRect(d, &c->cv, FALSE); }
+
+static void GeButtons(HWND d) {
+    EnableWindow(GetDlgItem(d, IDOK), !BufEq(g_edBuf, g_edN, g_edDisk, g_edDiskN));
+    EnableWindow(GetDlgItem(d, IDC_GE_UNDO), !BufEq(g_edBuf, g_edN, g_edOrig, g_edOrigN) || !BufEq(g_edDisk, g_edDiskN, g_edOrig, g_edOrigN));
+}
+
+static void GeScroll(HWND d, GeCtx* c, int to) {
+    const int mx = c->rowN - GeVisible(c);
+    if (to > mx) to = mx;
+    if (to < 0) to = 0;
+    c->scroll = to;
+    SCROLLINFO si;
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
+    si.nMin = 0;
+    si.nMax = c->rowN - 1;
+    si.nPage = (UINT)GeVisible(c);
+    si.nPos = to;
+    si.nTrackPos = 0;
+    SetScrollInfo(GetDlgItem(d, IDC_GE_SB), SB_CTL, &si, TRUE);
+    GeInvalidate(d, c);
+}
+
+static const wchar_t* const GE_TABS[GP_PAGES] = { L"Видео", L"Оптимизация", L"Функции", L"Звук", L"Интерфейс" };
+
+static void GeSetPage(HWND d, GeCtx* c, int page) {
+    c->page = page;
+    c->rowN = GpPage(page, c->rows);
+    for (int i = 0; i < GP_PAGES; ++i) {
+        wchar_t t[32];
+        t[0] = 0;
+        if (i == page) Cat(t, 32, L"» ");
+        Cat(t, 32, GE_TABS[i]);
+        if (i == page) Cat(t, 32, L" «");
+        SetDlgItemTextW(d, IDC_GE_TAB + i, t);
+        InvalidateRect(GetDlgItem(d, IDC_GE_TAB + i), NULL, TRUE);
+    }
+    GeScroll(d, c, 0);
+}
+
+// Прямоугольник элемента управления строки, начинающейся на высоте y
+static RECT GeCtl(const GeCtx* c, int y) {
+    RECT r;
+    r.right = c->cv.right - 6;
+    r.left = r.right - (c->cv.right - c->cv.left) * 2 / 5;
+    r.top = y + 3;
+    r.bottom = r.top + c->lineH + 4;
+    return r;
+}
+static void GeTrack(const RECT& ctl, int* x0, int* x1) { *x0 = ctl.left + 8; *x1 = ctl.right - 56; }
+
+static void GeBox(HDC dc, const RECT& r, COLORREF fill, COLORREF edge, int round) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, edge);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, round, round);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(p);
+    DeleteObject(b);
+}
+
+// Текущий размер окна из файла; false — ключей нет
+static bool GeRes(const GParam& p, int* w, int* h) {
+    return GpGet(p, p.key, g_edBuf, g_edN, w) && GpGet(p, "RenderHei", g_edBuf, g_edN, h);
+}
+
+static void GeDrawValue(HDC dc, const GeCtx* c, const GParam& p, const RECT& ctl, COLORREF fg, COLORREF gray) {
+    const bool dk = c->d.dark;
+    const COLORREF field = dk ? CL_EDIT : GetSysColor(COLOR_WINDOW);
+    const COLORREF edge = dk ? CL_EDGE_HOT : RGB(150, 150, 150);
+    wchar_t t[64];
+    t[0] = 0;
+    int v = 0, h = 0;
+    const bool have = p.kind == K_RES ? GeRes(p, &v, &h) : GpGet(p, p.key, g_edBuf, g_edN, &v);
+    RECT tr = ctl;
+    SetTextColor(dc, fg);
+    if (p.kind == K_RO) {
+        int at, len;
+        char a8[64];
+        int n = 0;
+        if (IniFind(g_edBuf, g_edN, p.sec, p.key, &at, &len)) for (; n < len && n < 63; ++n) a8[n] = g_edBuf[at + n];
+        const int w = n ? MultiByteToWideChar(CP_ACP, 0, a8, n, t, 63) : 0;
+        t[w] = 0;
+        DrawTextW(dc, w ? t : L"нет в файле", -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        return;
+    }
+    if (p.kind == K_SW) {
+        RECT b;
+        b.left = ctl.left; b.top = (ctl.top + ctl.bottom) / 2 - 7; b.right = b.left + 14; b.bottom = b.top + 14;
+        const bool on = have && v != 0;
+        GeBox(dc, b, on ? CL_ACCENT : field, on ? CL_ACCENT : edge, 5);
+        if (on) {
+            HPEN cp = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+            HGDIOBJ oc = SelectObject(dc, cp);
+            MoveToEx(dc, b.left + 3, b.top + 7, NULL);
+            LineTo(dc, b.left + 6, b.top + 10);
+            LineTo(dc, b.left + 11, b.top + 4);
+            SelectObject(dc, oc);
+            DeleteObject(cp);
+        }
+        tr.left = b.right + 8;
+        if (!have) SetTextColor(dc, gray);
+        DrawTextW(dc, !have ? L"нет в файле" : on ? L"Вкл" : L"Выкл", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+    if (p.kind == K_CH || p.kind == K_RES) {
+        GeBox(dc, ctl, field, edge, 6);
+        if (!have) CopyStr(t, L"нет в файле", 64);
+        else if (p.kind == K_RES) {
+            wchar_t n[12];
+            UtoW(n, (unsigned)v); Cat(t, 64, n); Cat(t, 64, L" × ");
+            UtoW(n, (unsigned)h); Cat(t, 64, n);
+        } else if (!GpOpt(p.opts, v, t, 64)) CopyStr(t, L"другое значение", 64);
+        tr.left += 16; tr.right -= 16;
+        DrawTextW(dc, t, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SetTextColor(dc, gray);
+        tr = ctl; tr.left += 6; tr.right -= 6;
+        DrawTextW(dc, L"‹", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(dc, L"›", -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+    int x0, x1;                                          // ползунок
+    GeTrack(ctl, &x0, &x1);
+    const int my = (ctl.top + ctl.bottom) / 2;
+    RECT tk;
+    tk.left = x0; tk.right = x1; tk.top = my - 2; tk.bottom = my + 2;
+    GeBox(dc, tk, field, edge, 2);
+    if (have) {
+        RECT kn;
+        kn.left = x0 + GpKnob(p, v, x1 - x0) - 5; kn.right = kn.left + 11; kn.top = ctl.top + 1; kn.bottom = ctl.bottom - 1;
+        GeBox(dc, kn, CL_ACCENT, CL_ACCENT, 5);
+        const int show = p.kind == K_SLI ? p.mn + p.mx - v : v;     // перевёрнутый ползунок: больше — лучше
+        wchar_t n[12];
+        if (show < 0) Cat(t, 64, L"-");
+        UtoW(n, (unsigned)(show < 0 ? -show : show)); Cat(t, 64, n);
+    } else {
+        CopyStr(t, L"нет", 64);
+        SetTextColor(dc, gray);
+    }
+    tr.left = x1 + 8;
+    DrawTextW(dc, t, -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+}
+
+// Рисует список в памяти и переносит на экран разом (без мерцания при перетаскивании)
+static void GePaint(HWND d, const GeCtx* c) {
+    PAINTSTRUCT ps;
+    HDC out = BeginPaint(d, &ps);
+    const int w = c->cv.right - c->cv.left, h = c->cv.bottom - c->cv.top;
+    HDC dc = CreateCompatibleDC(out);
+    HBITMAP bm = dc ? CreateCompatibleBitmap(out, w, h) : NULL;
+    if (bm) {
+        HGDIOBJ obm = SelectObject(dc, bm);
+        SetViewportOrgEx(dc, -c->cv.left, -c->cv.top, NULL);
+        const bool dk = c->d.dark;
+        const COLORREF bg = dk ? CL_BG : GetSysColor(COLOR_BTNFACE);
+        const COLORREF fg = dk ? CL_TEXT : GetSysColor(COLOR_BTNTEXT);
+        const COLORREF gray = dk ? RGB(150, 150, 150) : RGB(95, 95, 95);
+        HBRUSH bb = CreateSolidBrush(bg), lb = CreateSolidBrush(dk ? CL_BTN : RGB(200, 200, 200));
+        FillRect(dc, &c->cv, bb);
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ of = SelectObject(dc, c->font);
+        const int vis = GeVisible(c);
+        for (int i = 0; i < vis && c->scroll + i < c->rowN; ++i) {
+            const GParam& p = GPARAMS[c->rows[c->scroll + i]];
+            const int y = c->cv.top + i * c->rowH;
+            const RECT ctl = GeCtl(c, y);
+            wchar_t nm[64];
+            CopyStr(nm, p.name, 64);
+            if (p.guess) Cat(nm, 64, L" *");
+            RECT r;
+            r.left = c->cv.left + 6; r.right = ctl.left - 6; r.top = ctl.top; r.bottom = ctl.bottom;
+            SelectObject(dc, c->bold ? c->bold : c->font);
+            SetTextColor(dc, fg);
+            DrawTextW(dc, nm, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, c->font);
+            GeDrawValue(dc, c, p, ctl, fg, gray);
+            r.right = c->cv.right - 6; r.top = ctl.bottom + 2; r.bottom = r.top + 2 * c->lineH;
+            SetTextColor(dc, gray);
+            DrawTextW(dc, p.desc, -1, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            RECT ln;
+            ln.left = c->cv.left; ln.right = c->cv.right; ln.top = y + c->rowH - 2; ln.bottom = ln.top + 1;
+            FillRect(dc, &ln, lb);
+        }
+        SelectObject(dc, of);
+        DeleteObject(lb);
+        DeleteObject(bb);
+        SetViewportOrgEx(dc, 0, 0, NULL);
+        BitBlt(out, c->cv.left, c->cv.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, obm);
+        DeleteObject(bm);
+    }
+    if (dc) DeleteDC(dc);
+    EndPaint(d, &ps);
+}
+
+static void GePutSlider(HWND d, GeCtx* c, int param, int x) {
+    const GParam& p = GPARAMS[param];
+    int x0, x1, cur = 0;
+    GeTrack(GeCtl(c, 0), &x0, &x1);
+    const int v = GpSlide(p, x - x0, x1 - x0);
+    if (GpGet(p, p.key, g_edBuf, g_edN, &cur) && cur == v) return;
+    if (GpPut(p, p.key, g_edBuf, &g_edN, INI_CAP, v)) { GeInvalidate(d, c); GeButtons(d); }
+}
+
+static void GeClick(HWND d, GeCtx* c, int x, int y) {
+    if (x < c->cv.left || x >= c->cv.right || y < c->cv.top || y >= c->cv.bottom || c->rowH <= 0) return;
+    const int i = (y - c->cv.top) / c->rowH;
+    if (i >= GeVisible(c) || c->scroll + i >= c->rowN) return;
+    const int param = c->rows[c->scroll + i];
+    const GParam& p = GPARAMS[param];
+    const RECT ctl = GeCtl(c, c->cv.top + i * c->rowH);
+    if (x < ctl.left || x >= ctl.right || y < ctl.top - 2 || y >= ctl.bottom + 2 || p.kind == K_RO) return;
+    SetFocus(GetDlgItem(d, IDC_GE_SB));                 // колесо мыши работает после щелчка по списку
+    int v = 0, h = 0;
+    if (p.kind == K_SL || p.kind == K_SLI) {
+        c->drag = param;
+        SetCapture(d);
+        GePutSlider(d, c, param, x);
+        return;
+    }
+    const int dir = x < ctl.left + (ctl.right - ctl.left) / 4 ? -1 : 1;    // левая четверть — назад
+    if (p.kind == K_SW) {
+        v = (GpGet(p, p.key, g_edBuf, g_edN, &v) && v != 0) ? 0 : 1;
+        GpPut(p, p.key, g_edBuf, &g_edN, INI_CAP, v);
+    } else if (p.kind == K_CH) {
+        wchar_t t[64];
+        int cnt = 0;
+        while (GpOpt(p.opts, cnt, t, 64)) ++cnt;
+        if (cnt <= 0) return;
+        if (!GpGet(p, p.key, g_edBuf, g_edN, &v) || v < 0 || v >= cnt) v = 0;
+        else v = (v + dir + cnt) % cnt;
+        GpPut(p, p.key, g_edBuf, &g_edN, INI_CAP, v);
+    } else if (p.kind == K_RES) {
+        int k = GeRes(p, &v, &h) ? GpResIndex(v, h) : -1;
+        k = k < 0 ? 0 : (k + dir + GP_RES_N) % GP_RES_N;
+        GpPut(p, p.key, g_edBuf, &g_edN, INI_CAP, GP_RES[k][0]);
+        GpPut(p, "RenderHei", g_edBuf, &g_edN, INI_CAP, GP_RES[k][1]);
+    }
+    GeInvalidate(d, c);
+    GeButtons(d);
+}
+
+static bool GeSave(HWND d, GeCtx* c) {
+    const int n = ReadSmall(c->path, g_edNow);
+    if (n >= 0 && !BufEq(g_edNow, n, g_edDisk, g_edDiskN) &&
+        !ShowMsgEx(d, L"Файл изменился, пока окно было открыто (Блокнот или игра). Перезаписать его тем, что в этом окне?",
+                   MB_ICONQUESTION, true))
+        return false;
+    if (!WriteAtomic(c->path, g_edBuf, g_edN)) {
+        ShowMsg(d, L"Не удалось записать файл (нет доступа или файл занят).", MB_ICONERROR);
+        return false;
+    }
+    BufCopy(g_edDisk, &g_edDiskN, g_edBuf, g_edN);
+    SyncTip();
+    GeButtons(d);
+    return true;
+}
+
+static void GeUndo(HWND d, GeCtx* c) {                  // как было при открытии окна, в том числе после сохранения
+    if (!BufEq(g_edDisk, g_edDiskN, g_edOrig, g_edOrigN)) {
+        if (!WriteAtomic(c->path, g_edOrig, g_edOrigN)) {
+            ShowMsg(d, L"Не удалось записать файл (нет доступа или файл занят).", MB_ICONERROR);
+            return;
+        }
+        BufCopy(g_edDisk, &g_edDiskN, g_edOrig, g_edOrigN);
+        SyncTip();
+    }
+    BufCopy(g_edBuf, &g_edN, g_edOrig, g_edOrigN);
+    GeInvalidate(d, c);
+    SetFocus(GetDlgItem(d, IDC_GE_SB));                 // нажатая кнопка станет недоступной
+    GeButtons(d);
+}
+
+static INT_PTR CALLBACK GeProc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    GeCtx* c = reinterpret_cast<GeCtx*>(CtxOf(d));
+    INT_PTR res = 0;
+    if (m == WM_INITDIALOG) {
+        c = reinterpret_cast<GeCtx*>(l);
+        SetWindowLongPtrW(d, GWLP_USERDATA, (LONG_PTR)c);
+        if (c->d.dark) {
+            DarkInit(d, &c->d);
+            SendMessageW(d, DM_SETDEFID, IDOK, 0);
+            HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+            SetWindowThemeFn swt = ux ? reinterpret_cast<SetWindowThemeFn>((void*)GetProcAddress(ux, "SetWindowTheme")) : NULL;
+            if (swt) swt(GetDlgItem(d, IDC_GE_SB), L"DarkMode_Explorer", NULL);
+        }
+        RECT r;
+        r.left = 8; r.top = 24; r.right = 400; r.bottom = 224;      // единицы диалога: между вкладками и пояснением
+        MapDialogRect(d, &r);
+        c->cv = r;
+        c->font = reinterpret_cast<HFONT>(SendMessageW(d, WM_GETFONT, 0, 0));
+        LOGFONTW lf;
+        if (c->font && GetObjectW(c->font, sizeof(lf), &lf)) { lf.lfWeight = FW_BOLD; c->bold = CreateFontIndirectW(&lf); }
+        c->lineH = 13;
+        HDC dc = GetDC(d);
+        if (dc) {
+            HGDIOBJ of = SelectObject(dc, c->font);
+            SIZE sz;
+            sz.cx = sz.cy = 0;
+            if (GetTextExtentPoint32W(dc, L"Ау", 2, &sz) && sz.cy > 0) c->lineH = (int)sz.cy;
+            SelectObject(dc, of);
+            ReleaseDC(d, dc);
+        }
+        c->rowH = 3 * c->lineH + 13;
+        for (int i = 0; i < GP_PAGES; ++i)
+            ShowWindow(GetDlgItem(d, IDC_GE_TAB + i), (c->target == 2 || i <= GP_FUNC) ? SW_SHOW : SW_HIDE);
+        SetDlgItemTextW(d, IDC_GE_HINT, c->target == 2
+            ? L"Файл игры. * — по названию ключа, не проверено. Действует на окна, открытые после сохранения; "
+              L"уже открытые окна при выходе могут переписать файл."
+            : L"Шаблон. * — по названию ключа, не проверено. Звук, интерфейс и видеокарта в шаблон не входят: "
+              L"при переключении графики они не меняются.");
+        GeSetPage(d, c, GP_VIDEO);
+        GeButtons(d);
+        return TRUE;
+    }
+    if (m == WM_CTLCOLORSTATIC && c && GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_GE_HINT) {
+        HDC dc = reinterpret_cast<HDC>(w);
+        if (c->d.dark) { SetTextColor(dc, RGB(150, 150, 150)); SetBkColor(dc, CL_BG); return (INT_PTR)c->d.bg; }
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkMode(dc, TRANSPARENT);
+        return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
+    }
+    if (c && DarkColors(d, m, w, &res)) return res;
+    if (!c) return FALSE;
+    switch (m) {
+    case WM_DRAWITEM:
+        if (!c->d.dark) return FALSE;
+        DrawDarkItem(reinterpret_cast<const DRAWITEMSTRUCT*>(l), &c->d);
+        return TRUE;
+    case WM_PAINT:
+        GePaint(d, c);
+        return TRUE;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        GeClick(d, c, (int)(short)LOWORD(l), (int)(short)HIWORD(l));
+        return TRUE;
+    case WM_MOUSEMOVE:
+        if (c->drag >= 0) GePutSlider(d, c, c->drag, (int)(short)LOWORD(l));
+        return TRUE;
+    case WM_LBUTTONUP:
+        if (c->drag >= 0) { c->drag = -1; ReleaseCapture(); }
+        return TRUE;
+    case WM_CAPTURECHANGED:
+        c->drag = -1;
+        return TRUE;
+    case WM_MOUSEWHEEL:
+        GeScroll(d, c, c->scroll + ((short)HIWORD(w) > 0 ? -1 : 1));
+        return TRUE;
+    case WM_VSCROLL: {
+        int to = c->scroll;
+        switch (LOWORD(w)) {
+        case SB_LINEUP: --to; break;
+        case SB_LINEDOWN: ++to; break;
+        case SB_PAGEUP: to -= GeVisible(c); break;
+        case SB_PAGEDOWN: to += GeVisible(c); break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: to = (int)HIWORD(w); break;
+        case SB_TOP: to = 0; break;
+        case SB_BOTTOM: to = c->rowN; break;
+        default: return TRUE;
+        }
+        GeScroll(d, c, to);
+        return TRUE;
+    }
+    case WM_ACTIVATE:                                   // вернулись из Блокнота: без своих правок перечитываем файл
+        if (LOWORD(w) != WA_INACTIVE && c->rowN && BufEq(g_edBuf, g_edN, g_edDisk, g_edDiskN)) {
+            const int n = ReadSmall(c->path, g_edNow);
+            if (n >= 0 && !BufEq(g_edNow, n, g_edDisk, g_edDiskN)) {
+                BufCopy(g_edDisk, &g_edDiskN, g_edNow, n);
+                BufCopy(g_edBuf, &g_edN, g_edNow, n);
+                GeInvalidate(d, c);
+                GeButtons(d);
+            }
+        }
+        return FALSE;
+    case WM_DESTROY:
+        if (c->bold) { DeleteObject(c->bold); c->bold = NULL; }
+        DarkFree(&c->d);
+        return FALSE;
+    case WM_COMMAND: {
+        const int id = LOWORD(w);
+        if (id >= IDC_GE_TAB && id < IDC_GE_TAB + GP_PAGES) {
+            GeSetPage(d, c, id - IDC_GE_TAB);
+            return TRUE;
+        }
+        switch (id) {
+        case IDOK: if (GeSave(d, c)) SetFocus(GetDlgItem(d, IDC_GE_SB)); return TRUE;
+        case IDC_GE_UNDO: GeUndo(d, c); return TRUE;
+        case IDC_GE_NOTE:
+            if (!BufEq(g_edBuf, g_edN, g_edDisk, g_edDiskN) &&
+                ShowMsgEx(d, L"Сначала сохранить ваши изменения? «Нет» — Блокнот откроет файл без них.", MB_ICONQUESTION, true) &&
+                !GeSave(d, c))
+                return TRUE;
+            OpenNotepad(d, c->path);
+            return TRUE;
+        case IDCANCEL:
+            if (!BufEq(g_edBuf, g_edN, g_edDisk, g_edDiskN) &&
+                ShowMsgEx(d, L"Есть несохранённые изменения. Сохранить их?", MB_ICONQUESTION, true) && !GeSave(d, c))
+                return TRUE;
+            EndDialog(d, 0);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+static bool GfxFilePath(wchar_t* out, const wchar_t* dir, int target) {
+    return MakePath(out, dir, target == 0 ? F_MIN : target == 1 ? F_USUAL : F_CUR);
+}
+
+static void OpenGfxEditor(HWND owner, const wchar_t* dir, int target) {
+    GeCtx c;
+    c.d.dark = IsDarkNow();
+    c.d.bg = NULL;
+    c.d.edit = NULL;
+    c.d.sel = 0;
+    c.d.pos = 0;
+    c.d.mingfx = 0;
+    c.d.marks = 0;
+    c.d.expand = 0;
+    c.d.text = NULL;
+    c.d.icon = 0;
+    c.d.ask = 0;
+    c.target = target;
+    c.page = 0;
+    c.scroll = 0;
+    c.drag = -1;
+    c.rowN = 0;
+    c.lineH = 13;
+    c.rowH = 52;
+    c.font = NULL;
+    c.bold = NULL;
+    c.cv.left = c.cv.top = c.cv.right = c.cv.bottom = 0;
+    g_edN = GfxFilePath(c.path, dir, target) ? ReadSmall(c.path, g_edBuf) : -1;
+    if (g_edN < 0) {
+        ShowMsg(owner, L"Файл не читается (его нет, он занят или больше 8 КБ).", MB_ICONERROR);
+        return;
+    }
+    BufCopy(g_edOrig, &g_edOrigN, g_edBuf, g_edN);
+    BufCopy(g_edDisk, &g_edDiskN, g_edBuf, g_edN);
+    const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (c.d.dark ? BS_OWNERDRAW : 0);
+    alignas(4) WORD buf[700];
+    WORD* p = buf;
+    PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+    PutD(p, 0);
+    PutW(p, 11);                                  // число элементов
+    PutW(p, 0); PutW(p, 0); PutW(p, 420); PutW(p, 272);
+    PutW(p, 0); PutW(p, 0);
+    PutS(p, target == 0 ? L"Шаблон «Минимальная»" : target == 1 ? L"Шаблон «Обычная»" : L"Настройки игры (SystemSettings.ini)");
+    PutW(p, 8); PutS(p, L"MS Shell Dlg");
+    for (int i = 0; i < GP_PAGES; ++i)
+        PutItem(p, buf, BTN, 8 + i * 64, 6, 60, 14, (WORD)(IDC_GE_TAB + i), 0x0080, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SBS_VERT, 402, 24, 10, 200, IDC_GE_SB, 0x0084, L"");
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 8, 228, 404, 20, IDC_GE_HINT, 0x0082, L"");
+    PutItem(p, buf, BTN | (c.d.dark ? 0 : BS_DEFPUSHBUTTON), 8, 252, 60, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN, 72, 252, 88, 15, IDC_GE_UNDO, 0x0080, L"Отменить изменения");
+    PutItem(p, buf, BTN, 164, 252, 56, 15, IDC_GE_NOTE, 0x0080, L"Блокнот");
+    PutItem(p, buf, BTN, 358, 252, 54, 15, IDCANCEL, 0x0080, L"Закрыть");
+    DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, GeProc, reinterpret_cast<LPARAM>(&c));
+    Trim();
+}
+
 // ---------- окно «Шаблоны графики» ----------
-// Сброс шаблонов на встроенные в exe: каждый отдельно или оба. Действует сразу; файл игры SystemSettings.ini не трогается.
+// Настроить, открыть в Блокноте, взять из игры или сбросить каждый шаблон; отдельно — файл игры (звук, интерфейс и т.д.).
 #define IDC_TP_HELP  660
 #define IDC_TP_DIR   661
 #define IDC_TP_SMIN  662
@@ -7257,6 +8163,15 @@ static const wchar_t* KillModeHint(int k) {
 #define IDC_TP_RUS   665
 #define IDC_TP_RALL  666
 #define IDC_TP_NOTE  667
+#define IDC_TP_EMIN  680     // «Настроить…», «Блокнот», «Взять из игры»: 680+ — «Минимальная», 690+ — «Обычная», 700+ — файл игры
+#define IDC_TP_NMIN  681
+#define IDC_TP_GMIN  682
+#define IDC_TP_EUS   690
+#define IDC_TP_NUS   691
+#define IDC_TP_GUS   692
+#define IDC_TP_EGAME 700
+#define IDC_TP_NGAME 701
+#define IDC_TP_SGAME 702
 struct TpCtx {
     DarkCtx d;                 // первым: общие обработчики темы работают через CtxOf()
     const wchar_t* dir;        // папка игры из поля окна настроек
@@ -7289,6 +8204,22 @@ static void TpReset(HWND d, const TpCtx* c, bool mn, bool us) {
     SetFocus(GetDlgItem(d, IDCANCEL));           // нажатая кнопка могла стать недоступной
 }
 
+static void TpFromGame(HWND d, const TpCtx* c, bool mn) {
+    if (!ShowMsgEx(d, mn ? L"Записать нынешние настройки игры в шаблон «Минимальная»? Прежний шаблон пропадёт."
+                         : L"Записать нынешние настройки игры в шаблон «Обычная»? Прежний шаблон пропадёт.",
+                   MB_ICONQUESTION, true))
+        return;
+    if (!TemplateFromGame(c->dir, mn))
+        ShowMsg(d, L"Не удалось: нет файла игры SystemSettings.ini или нет доступа.", MB_ICONERROR);
+    SyncTip();
+    TpRefresh(d, c);
+}
+
+static void TpNotepad(HWND d, const TpCtx* c, int target) {
+    wchar_t p[MAX_PATH];
+    if (GfxFilePath(p, c->dir, target)) OpenNotepad(d, p);
+}
+
 static INT_PTR CALLBACK TpProc(HWND d, UINT m, WPARAM w, LPARAM l) {
     TpCtx* c = reinterpret_cast<TpCtx*>(CtxOf(d));
     INT_PTR res = 0;
@@ -7298,18 +8229,13 @@ static INT_PTR CALLBACK TpProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         if (c->d.dark) { DarkInit(d, &c->d); SendMessageW(d, DM_SETDEFID, IDCANCEL, 0); }
         SetDlgItemTextW(d, IDC_TP_DIR, c->dir);
         SetDlgItemTextW(d, IDC_TP_HELP,
-            L"Игра читает файл userdata\\SystemSettings.ini при запуске окна. Рядом лежат два шаблона: "
-            L"SystemSettings_minimal.ini и SystemSettings_usual.ini.\n\n"
-            L"F11 копирует один из шаблонов поверх файла игры. В меню трея видно, с каким шаблоном он совпадает: "
-            L"«Минимальная», «Обычная», а если ни с одним — «Пользовательская».\n\n"
-            L"Свои настройки: измените нужный шаблон. Программа его не перезаписывает. Если шаблон удалить, "
-            L"она создаст стандартный.");
+            L"F11 переносит в файл игры настройки графики из шаблона: видео, «Оптимизацию» и «Функции». Видеокарта, "
+            L"звук и интерфейс остаются как есть и при определении «Минимальная / Обычная» не учитываются.");
         SetDlgItemTextW(d, IDC_TP_NOTE,
-            L"«Сбросить» действует сразу и меняет только шаблон, не файл игры. Если сброшен включённый шаблон, "
-            L"будет «Пользовательская»: F11 поставит минимальную, ещё раз F11 — обычную. Открытые окна игры "
-            L"не меняются.");
+            L"«Взять из игры»: настройте графику в игре, закройте окно игры (тогда она запишет файл) и нажмите кнопку. "
+            L"Всё действует на окна, открытые после этого.");
         TpRefresh(d, c);
-        FitTextCtl(d, IDC_TP_HELP, 40);
+        FitTextCtl(d, IDC_TP_HELP, 30);
         FitTextCtl(d, IDC_TP_NOTE, 24);
         return TRUE;
     }
@@ -7333,12 +8259,23 @@ static INT_PTR CALLBACK TpProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         if (!c || !c->d.dark) return FALSE;
         DrawDarkItem(reinterpret_cast<const DRAWITEMSTRUCT*>(l), &c->d);
         return TRUE;
+    case WM_ACTIVATE:                                                // вернулись из Блокнота или редактора
+        if (c && LOWORD(w) != WA_INACTIVE) { TpRefresh(d, c); SyncTip(); }
+        return FALSE;
     case WM_DESTROY:
         if (c) DarkFree(&c->d);
         return FALSE;
     case WM_COMMAND:
         if (!c) break;
         switch (LOWORD(w)) {
+        case IDC_TP_EMIN:  OpenGfxEditor(d, c->dir, 0); return TRUE;
+        case IDC_TP_EUS:   OpenGfxEditor(d, c->dir, 1); return TRUE;
+        case IDC_TP_EGAME: OpenGfxEditor(d, c->dir, 2); return TRUE;
+        case IDC_TP_NMIN:  TpNotepad(d, c, 0); return TRUE;
+        case IDC_TP_NUS:   TpNotepad(d, c, 1); return TRUE;
+        case IDC_TP_NGAME: TpNotepad(d, c, 2); return TRUE;
+        case IDC_TP_GMIN:  TpFromGame(d, c, true); return TRUE;
+        case IDC_TP_GUS:   TpFromGame(d, c, false); return TRUE;
         case IDC_TP_RMIN: TpReset(d, c, true, false); return TRUE;
         case IDC_TP_RUS:  TpReset(d, c, false, true); return TRUE;
         case IDC_TP_RALL:                                            // оба: только те, что отличаются
@@ -7368,23 +8305,32 @@ static void OpenTemplates(HWND owner, const wchar_t* dir) {
     c.dir = dir;
     const DWORD BTN = WS_CHILD | WS_VISIBLE | WS_TABSTOP | (c.d.dark ? BS_OWNERDRAW : 0);
     const DWORD LBL = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
-    alignas(4) WORD buf[700];
+    alignas(4) WORD buf[900];
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
-    PutW(p, 9);                                   // число элементов
+    PutW(p, 18);                                  // число элементов
     PutW(p, 0); PutW(p, 0); PutW(p, 300); PutW(p, 200);
     PutW(p, 0); PutW(p, 0);
     PutS(p, L"Шаблоны графики");
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
-    PutItem(p, buf, LBL, 8, 8, 284, 72, IDC_TP_HELP, 0x0082, L"");
-    PutItem(p, buf, LBL | SS_PATHELLIPSIS, 8, 86, 284, 10, IDC_TP_DIR, 0x0082, L"");
-    PutItem(p, buf, LBL, 8, 103, 200, 10, IDC_TP_SMIN, 0x0082, L"");
-    PutItem(p, buf, BTN, 222, 101, 70, 14, IDC_TP_RMIN, 0x0080, L"Сбросить");
-    PutItem(p, buf, LBL, 8, 121, 200, 10, IDC_TP_SUS, 0x0082, L"");
-    PutItem(p, buf, BTN, 222, 119, 70, 14, IDC_TP_RUS, 0x0080, L"Сбросить");
-    PutItem(p, buf, BTN, 222, 137, 70, 14, IDC_TP_RALL, 0x0080, L"Сбросить оба");
-    PutItem(p, buf, LBL, 8, 156, 284, 24, IDC_TP_NOTE, 0x0082, L"");
+    PutItem(p, buf, LBL, 8, 8, 284, 33, IDC_TP_HELP, 0x0082, L"");
+    PutItem(p, buf, LBL | SS_PATHELLIPSIS, 8, 45, 284, 10, IDC_TP_DIR, 0x0082, L"");
+    PutItem(p, buf, LBL, 8, 60, 284, 10, IDC_TP_SMIN, 0x0082, L"");
+    PutItem(p, buf, BTN, 8, 71, 68, 14, IDC_TP_EMIN, 0x0080, L"Настроить...");
+    PutItem(p, buf, BTN, 80, 71, 68, 14, IDC_TP_NMIN, 0x0080, L"Блокнот");
+    PutItem(p, buf, BTN, 152, 71, 68, 14, IDC_TP_GMIN, 0x0080, L"Взять из игры");
+    PutItem(p, buf, BTN, 224, 71, 68, 14, IDC_TP_RMIN, 0x0080, L"Сбросить");
+    PutItem(p, buf, LBL, 8, 91, 284, 10, IDC_TP_SUS, 0x0082, L"");
+    PutItem(p, buf, BTN, 8, 102, 68, 14, IDC_TP_EUS, 0x0080, L"Настроить...");
+    PutItem(p, buf, BTN, 80, 102, 68, 14, IDC_TP_NUS, 0x0080, L"Блокнот");
+    PutItem(p, buf, BTN, 152, 102, 68, 14, IDC_TP_GUS, 0x0080, L"Взять из игры");
+    PutItem(p, buf, BTN, 224, 102, 68, 14, IDC_TP_RUS, 0x0080, L"Сбросить");
+    PutItem(p, buf, LBL, 8, 123, 284, 10, IDC_TP_SGAME, 0x0082, L"Файл игры (все настройки, в том числе звук и интерфейс):");
+    PutItem(p, buf, BTN, 8, 134, 68, 14, IDC_TP_EGAME, 0x0080, L"Настроить...");
+    PutItem(p, buf, BTN, 80, 134, 68, 14, IDC_TP_NGAME, 0x0080, L"Блокнот");
+    PutItem(p, buf, LBL, 8, 153, 284, 24, IDC_TP_NOTE, 0x0082, L"");
+    PutItem(p, buf, BTN, 8, 182, 80, 14, IDC_TP_RALL, 0x0080, L"Сбросить оба");
     PutItem(p, buf, BTN, 238, 182, 54, 14, IDCANCEL, 0x0080, L"Закрыть");
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, TpProc, reinterpret_cast<LPARAM>(&c));
 }

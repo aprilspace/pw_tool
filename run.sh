@@ -105,6 +105,11 @@ for body in re.split(r'(?m)^(?=static [^\n(]*\()', s):
                 elif atom == '0x0082':
                     need = lines(t, w) * 13
                     if need > cy * 1.625 + 1: print('%s «%s»: не помещается %s: «%s…» (%d px из %d)' % (name, title, idn, t[:40], need, cy * 1.625)); bad += 1
+# описания параметров редактора графики: не длиннее двух строк в списке (ширина списка ~588 px)
+if FONT and 'GPARAMS[] = {' in s:
+    tab = s[s.index('GPARAMS[] = {'):s.index('#define GP_COUNT')]
+    for d in re.findall(r'L"((?:[^"\\]|\\.)*)"\s*\)?\s*[}),]\s*,?\s*$', tab, re.M):
+        if d and lines(d, 576) > 2: print('редактор графики: описание не помещается в 2 строки: %s…' % d[:50]); bad += 1
 print('layout: windows=%d problems=%d%s' % (wins, bad, "" if FONT else ' (тексты не измерялись: нет PIL/DejaVu)'))
 sys.exit(1 if bad else 0)
 PY
@@ -125,7 +130,9 @@ def cut(a, b):
 if k in ("launch", "info", "hist", "queue"):
     w("logic_extract.inc", cut("// >>> LOGIC", "// <<< LOGIC"))
 if k == "queue":
-    w("gfx_extract.inc", cut("// 1 — файлы совпадают, 0 — различаются", "// ---------- звук ----------"))
+    w("gfx_extract.inc", cut("// >>> GFX", "// <<< GFX"))
+    w("ini_extract.inc", cut("// >>> INI", "// <<< INI"))
+    w("tpl_extract.inc", cut("static const char INI_MIN[]", "// ---------- мелкие помощники"))
     w("dup_extract.inc", cut("// >>> DUP", "// <<< DUP"))
     w("seen_extract.inc", cut("// >>> SEEN", "// <<< SEEN"))
     w("queue_extract.inc", cut("static DWORD g_lqNextAt, g_lqLast;", "// ---------- подбор числа окон и задержки ----------"))

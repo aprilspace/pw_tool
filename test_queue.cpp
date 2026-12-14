@@ -74,7 +74,8 @@ static int run(int holdS, int maxSec, int* closedAt) {
     return maxRun;
 }
 
-// ---- определение графики: настоящий код из main.cpp на поддельной файловой системе ----
+// ---- определение и переключение графики: настоящий код из main.cpp на поддельной файловой системе ----
+#include "ini_extract.inc"
 namespace gfx {
 typedef void* HANDLE; typedef void* HMODULE; typedef unsigned long DWORD;
 #define MAX_PATH 260
@@ -90,6 +91,7 @@ typedef void* HANDLE; typedef void* HMODULE; typedef unsigned long DWORD;
 #define FILE_SHARE_WRITE 2
 #define FILE_SHARE_DELETE 4
 #define CREATE_NEW 1
+#define CREATE_ALWAYS 2
 #define OPEN_EXISTING 3
 #define ERROR_FILE_NOT_FOUND 2
 #define ERROR_PATH_NOT_FOUND 3
@@ -100,21 +102,24 @@ typedef void* HANDLE; typedef void* HMODULE; typedef unsigned long DWORD;
 #define F_CUR L"cur"
 #define F_MIN L"min"
 #define F_USUAL L"usual"
-static const char INI_MIN[] = "DEFMIN"; static const char INI_USUAL[] = "DEFUSUAL";
-struct F { bool have, locked; char d[2000]; int n; } fs[5];       // 0 cur, 1 min, 2 usual, 3-4 временные
-static DWORD attr[5]; static bool moveFail, writeFail;
-static int pos[5], openN, notes; static DWORD err; static bool readFail;
+#define TPL(card, v, o, c, snd) "[Info]\r\ncard = " card "\r\n\r\n[Video]\r\nSight = " v "\r\nSoundQuality = " snd "\r\n\r\n" \
+    "[Optimize]\r\nH = " o "\r\n\r\n[Comeback]\r\nC = " c "\r\nUIScale = " snd "\r\n\r\n[Audio]\r\nSoundVol = " snd "\r\n\r\n[UI]\r\nTheme = " snd "\r\n"
+static const char INI_MIN[] = TPL("A", "0", "1", "1", "0"); static const char INI_USUAL[] = TPL("A", "4", "0", "1", "0");
+struct F { bool have, locked; char d[9000]; int n; } fs[6];       // 0 cur, 1 min, 2 usual, 3-5 временные
+static DWORD attr[6]; static bool moveFail, writeFail;
+static int pos[6], openN, notes; static DWORD err; static bool readFail;
 static wchar_t g_dir[MAX_PATH];
-static int id(const wchar_t* p) { int i = p[0] == L'c' ? 0 : p[0] == L'm' ? 1 : 2; return wcsstr(p, L".tmp") ? i + 2 : i; }
+static int id(const wchar_t* p) { int i = p[0] == L'c' ? 0 : p[0] == L'm' ? 1 : 2; return wcsstr(p, L".tmp") ? i + 3 : i; }
 static bool MakePath(wchar_t* o, const wchar_t*, const wchar_t* n) { CopyStr(o, n, MAX_PATH); return true; }
 static HANDLE CreateFileW(const wchar_t* p, int, int, void*, int mode, int, void*) {
     int i = id(p);
     if (mode == CREATE_NEW) { if (fs[i].have) { err = ERROR_FILE_EXISTS; return INVALID_HANDLE_VALUE; } fs[i].have = true; fs[i].n = 0; }
+    else if (mode == CREATE_ALWAYS) { fs[i].have = true; fs[i].n = 0; }
     else if (!fs[i].have || fs[i].locked) { err = fs[i].have ? 32 : ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
     pos[i] = 0; ++openN; return (HANDLE)(long long)(i + 1);
 }
 static int hi(HANDLE h) { return (int)(long long)h - 1; }
-static int ReadFile(HANDLE h, void* b, DWORD cap, DWORD* got, void*) { int i = hi(h); if (readFail) return 0; int n = fs[i].n - pos[i]; if (n > (int)cap) n = (int)cap; memcpy(b, fs[i].d + pos[i], n); pos[i] += n; *got = n; return 1; }
+static int ReadFile(HANDLE h, void* b, DWORD cap, DWORD* got, void*) { int i = hi(h); if (readFail) return 0; int n = fs[i].n - pos[i]; if (n > (int)cap) n = (int)cap; if (n > 700) n = 700; memcpy(b, fs[i].d + pos[i], n); pos[i] += n; *got = n; return 1; }
 static int WriteFile(HANDLE h, const void* b, DWORD len, DWORD* w, void*) { int i = hi(h); if (writeFail) return 0; memcpy(fs[i].d, b, len); fs[i].n = len; *w = len; return 1; }
 static void CloseHandle(HANDLE) { --openN; }
 static void DeleteFileW(const wchar_t* p) { fs[id(p)].have = false; }
@@ -122,7 +127,6 @@ static DWORD GetLastError() { return err; }
 static DWORD GetFileAttributesW(const wchar_t* p) { int i = id(p); if (fs[i].have) return FILE_ATTRIBUTE_NORMAL | attr[i]; err = ERROR_FILE_NOT_FOUND; return INVALID_FILE_ATTRIBUTES; }
 static void SetFileAttributesW(const wchar_t* p, DWORD a) { attr[id(p)] = a & FILE_ATTRIBUTE_READONLY; }
 static int MoveFileExW(const wchar_t* a, const wchar_t* b, int) { int x = id(a), y = id(b); if (moveFail || attr[y] || !fs[x].have) return 0; fs[y] = fs[x]; fs[x].have = false; return 1; }
-static int CopyFileW(const wchar_t*, const wchar_t*, int) { return 1; }
 static struct { wchar_t szTip[128]; } g_nid;
 typedef int (*ShellNotifyIconWFn)(DWORD, void*);
 static int fakeNotify(DWORD, void*) { ++notes; return 1; }
@@ -131,46 +135,169 @@ static void FreeLibrary(HMODULE) {}
 static void* Proc(HMODULE, const char*) { return (void*)&fakeNotify; }
 #include "gfx_extract.inc"
 static void put(int i, const char* s) { fs[i].have = true; fs[i].n = (int)strlen(s); memcpy(fs[i].d, s, fs[i].n); }
+static bool is(int i, const char* s) { return fs[i].have && fs[i].n == (int)strlen(s) && !memcmp(fs[i].d, s, fs[i].n); }
 static void test() {
     // шаблонов нет: создаются из встроенных
-    put(0, "DEFMIN"); CHECK(ReadGfx() == 1 && fs[1].have && fs[2].have);
-    put(0, "DEFUSUAL"); CHECK(ReadGfx() == 2);
-    put(0, "other"); CHECK(ReadGfx() == 3);
+    put(0, INI_MIN); CHECK(ReadGfx() == 1 && is(1, INI_MIN) && is(2, INI_USUAL));
+    put(0, INI_USUAL); CHECK(ReadGfx() == 2);
+    // видеокарта, звук и интерфейс не учитываются
+    put(0, TPL("B", "0", "1", "1", "2")); CHECK(ReadGfx() == 1);
+    put(0, TPL("B", "4", "0", "1", "2")); CHECK(ReadGfx() == 2);
+    // отличие в любом из трёх разделов графики
+    put(0, TPL("A", "1", "1", "1", "0")); CHECK(ReadGfx() == 3);
+    put(0, TPL("A", "0", "0", "1", "0")); CHECK(ReadGfx() == 3);
+    put(0, TPL("A", "0", "1", "0", "0")); CHECK(ReadGfx() == 3);
     // изменённый пользователем шаблон не перезаписывается и считается эталоном
-    put(1, "MYMIN"); put(0, "MYMIN"); CHECK(ReadGfx() == 1 && fs[1].n == 5);
-    put(0, "DEFMIN"); CHECK(ReadGfx() == 3);
-    put(0, "MYM"); CHECK(ReadGfx() == 3); put(0, "MYMIx"); CHECK(ReadGfx() == 3); put(0, "MYMINx"); CHECK(ReadGfx() == 3);
-    // длинные файлы с отличием во втором куске
-    char big[1500]; memset(big, 'a', sizeof big - 1); big[1499] = 0; put(1, big); put(0, big); CHECK(ReadGfx() == 1);
-    big[1000] = 'b'; put(0, big); CHECK(ReadGfx() == 3);
-    // подсказка и меню: изменение файла замечается, значок обновляется только при изменении
-    put(0, "DEFUSUAL"); SyncTip(); CHECK(g_gfxShown == 2 && notes == 1 && wcsstr(g_nid.szTip, L"обычная"));
+    put(1, TPL("Z", "7", "1", "1", "0")); put(0, TPL("A", "7", "1", "1", "1")); CHECK(ReadGfx() == 1 && is(1, TPL("Z", "7", "1", "1", "0")));
+    // сбои чтения: последнее достоверное состояние
+    put(1, INI_MIN); put(0, INI_USUAL); SyncTip(); CHECK(g_gfxShown == 2 && notes == 1 && wcsstr(g_nid.szTip, L"обычная"));
     SyncTip(); CHECK(notes == 1);
-    put(0, "zzz"); SyncTip(); CHECK(g_gfxShown == 3 && notes == 2 && wcsstr(g_nid.szTip, L"пользовательская"));
-    put(0, big); put(1, big); SyncTip(); CHECK(g_gfxShown == 1 && wcsstr(g_nid.szTip, L"минимальная"));
-    // занятый файл / сбой чтения: последнее достоверное состояние, а не «пользовательская»
-    fs[0].locked = true; CHECK(ReadGfx() == -1 && DetectGfx() == 1); fs[0].locked = false;
-    readFail = true; CHECK(ReadGfx() == -1 && DetectGfx() == 1); readFail = false;
-    fs[2].locked = true; put(0, "zzz"); CHECK(ReadGfx() == -1 && DetectGfx() == 1);
-    put(0, big); CHECK(ReadGfx() == 1);                          // совпал с читаемым шаблоном — этого достаточно
-    fs[2].locked = false; fs[1].locked = true; put(0, "DEFUSUAL"); CHECK(ReadGfx() == 2);
-    put(0, "zzz"); CHECK(ReadGfx() == -1); fs[1].locked = false;
-    // рабочего файла нет — старое состояние не показываем
-    fs[0].have = false; CHECK(ReadGfx() == 0 && DetectGfx() == 0);
-    SyncTip(); CHECK(wcsstr(g_nid.szTip, L"не читается"));
-    // сброс шаблонов: по отдельности, файл игры не трогается
-    put(0, "game"); put(1, "A"); put(2, "B");
-    CHECK(TemplateState(g_dir, true) == 0 && TemplateState(g_dir, false) == 0);
-    CHECK(ResetTemplate(g_dir, true) && TemplateState(g_dir, true) == 1 && fs[2].n == 1 && fs[0].n == 4 && !fs[3].have);
-    CHECK(ResetTemplate(g_dir, false) && TemplateState(g_dir, false) == 1 && !fs[4].have);
-    put(1, "DEFMINx"); CHECK(TemplateState(g_dir, true) == 0); put(1, "DEF"); CHECK(TemplateState(g_dir, true) == 0);
-    put(1, "DEFMIx"); CHECK(TemplateState(g_dir, true) == 0);
+    fs[0].locked = true; CHECK(ReadGfx() == -1 && DetectGfx() == 2); fs[0].locked = false;
+    readFail = true; CHECK(ReadGfx() == -1 && DetectGfx() == 2); readFail = false;
+    fs[1].locked = true; CHECK(ReadGfx() == 2);
+    put(0, TPL("A", "1", "1", "1", "0")); CHECK(ReadGfx() == -1); fs[1].locked = false; CHECK(ReadGfx() == 3);
+    fs[2].locked = true; CHECK(ReadGfx() == -1); put(0, INI_MIN); CHECK(ReadGfx() == 1); fs[2].locked = false;
+    // слишком большой файл не читается целиком
+    put(0, INI_MIN); memset(fs[0].d + fs[0].n, '\n', INI_CAP - fs[0].n); fs[0].n = INI_CAP; CHECK(ReadGfx() == -1);
+    fs[0].n = INI_CAP - 1; CHECK(ReadGfx() == 1);
+    fs[0].have = false; CHECK(ReadGfx() == 0 && DetectGfx() == 0); SyncTip(); CHECK(wcsstr(g_nid.szTip, L"не читается"));
+    // переключение: меняется только графика
+    put(0, TPL("MINE", "0", "1", "1", "2")); CHECK(ApplyGfx(false) && is(0, TPL("MINE", "4", "0", "1", "2")) && ReadGfx() == 2);
+    attr[0] = FILE_ATTRIBUTE_READONLY; CHECK(ApplyGfx(true) && is(0, TPL("MINE", "0", "1", "1", "2")) && attr[0] == FILE_ATTRIBUTE_READONLY); attr[0] = 0;
+    moveFail = true; CHECK(!ApplyGfx(false) && is(0, TPL("MINE", "0", "1", "1", "2")) && !fs[3].have); moveFail = false;
+    writeFail = true; CHECK(!ApplyGfx(false) && is(0, TPL("MINE", "0", "1", "1", "2")) && !fs[3].have); writeFail = false;
+    fs[0].locked = true; CHECK(!ApplyGfx(false)); fs[0].locked = false;
+    fs[2].locked = true; CHECK(!ApplyGfx(false) && is(0, TPL("MINE", "0", "1", "1", "2"))); fs[2].locked = false;
+    put(2, "[Audio]\r\nSoundVol = 5\r\n"); CHECK(!ApplyGfx(false) && is(0, TPL("MINE", "0", "1", "1", "2")));   // в шаблоне нет графики
+    put(2, ""); CHECK(!ApplyGfx(false)); put(2, INI_USUAL);
+    fs[0].have = false; CHECK(ApplyGfx(false) && is(0, INI_USUAL));                                           // файла игры нет: весь шаблон
+    // состояние шаблона, сброс, «взять из игры»
+    put(1, TPL("B", "0", "1", "1", "2")); CHECK(TemplateState(g_dir, true) == 1);               // только звук и карта: стандартный
+    put(1, TPL("A", "3", "1", "1", "0")); CHECK(TemplateState(g_dir, true) == 0);
+    put(1, INI_MIN); IniSet(fs[1].d, &fs[1].n, 9000, "Video", "Extra", "1", 1); CHECK(TemplateState(g_dir, true) == 0);   // лишний ключ — изменён
+    put(1, "[Video]\r\nSight = 0\r\n"); CHECK(TemplateState(g_dir, true) == 0);                        // ключей не хватает — изменён
+    put(1, ""); fs[0].have = false; CHECK(!ApplyGfx(true) && !fs[0].have); put(0, INI_MIN);       // пустой шаблон не становится файлом игры
     readFail = true; CHECK(TemplateState(g_dir, true) == -1); readFail = false;
-    attr[1] = FILE_ATTRIBUTE_READONLY; CHECK(ResetTemplate(g_dir, true) && attr[1] == FILE_ATTRIBUTE_READONLY); attr[1] = 0;
-    put(1, "A"); moveFail = true; CHECK(!ResetTemplate(g_dir, true) && fs[1].n == 1 && !fs[3].have); moveFail = false;
-    writeFail = true; CHECK(!ResetTemplate(g_dir, true) && fs[1].n == 1); writeFail = false;
-    put(3, "junk"); CHECK(ResetTemplate(g_dir, true) && TemplateState(g_dir, true) == 1);
+    attr[1] = FILE_ATTRIBUTE_READONLY; CHECK(ResetTemplate(g_dir, true) && is(1, INI_MIN) && attr[1] == FILE_ATTRIBUTE_READONLY); attr[1] = 0;
+    CHECK(ResetTemplate(g_dir, false) && is(2, INI_USUAL));
+    put(0, TPL("MINE", "9", "1", "0", "2")); CHECK(TemplateFromGame(g_dir, true) && is(1, TPL("MINE", "9", "1", "0", "2")) && is(2, INI_USUAL) && ReadGfx() == 1);
+    CHECK(TemplateFromGame(g_dir, false) && is(2, TPL("MINE", "9", "1", "0", "2")));
+    put(1, INI_MIN); fs[0].have = false; CHECK(!TemplateFromGame(g_dir, true) && is(1, INI_MIN));
+    put(0, ""); CHECK(!TemplateFromGame(g_dir, true) && is(1, INI_MIN));
     CHECK(openN == 0);
+}
+}
+
+// ---- разбор ini и таблица параметров редактора (настоящие шаблоны из main.cpp) ----
+namespace ed {
+#include "tpl_extract.inc"
+static char b[INI_CAP]; static int n;
+static void set(const char* s) { n = (int)strlen(s); memcpy(b, s, n); }
+static bool is(const char* s) { return n == (int)strlen(s) && !memcmp(b, s, n); }
+static bool eqv(const char* a, const char* c) { return IniValEq(a, (int)strlen(a), c, (int)strlen(c)); }
+static bool same(const char* g, const char* t) { return IniSameGfx(g, (int)strlen(g), t, (int)strlen(t)); }
+static void test() {
+    int at, len;
+    // разбор
+    set("\xEF\xBB\xBF[Video]\r\n ; Sight = 9\r\n  Sight=3  \r\n\r\n[Audio]\nSight = 1");
+    CHECK(IniFind(b, n, "video", "SIGHT", &at, &len) && len == 1 && b[at] == '3');
+    CHECK(IniFind(b, n, "Audio", "Sight", &at, &len) && b[at] == '1');
+    CHECK(!IniFind(b, n, "Video", "Sigh", &at, &len) && !IniFind(b, n, "Video", "Sights", &at, &len) && !IniFind(b, n, "UI", "Sight", &at, &len));
+    set("[Video]\r\nEmpty =\r\n"); CHECK(IniFind(b, n, "Video", "Empty", &at, &len) && len == 0);
+    // запись
+    set("[Video]\r\nA = 1\r\nB = 2\r\n\r\n[UI]\r\nT = 0\r\n");
+    CHECK(IniSet(b, &n, INI_CAP, "Video", "A", "100", 3) && is("[Video]\r\nA = 100\r\nB = 2\r\n\r\n[UI]\r\nT = 0\r\n"));
+    CHECK(IniSet(b, &n, INI_CAP, "Video", "A", "7", 1) && is("[Video]\r\nA = 7\r\nB = 2\r\n\r\n[UI]\r\nT = 0\r\n"));
+    CHECK(IniSet(b, &n, INI_CAP, "Video", "C", "3", 1) && is("[Video]\r\nA = 7\r\nB = 2\r\nC = 3\r\n\r\n[UI]\r\nT = 0\r\n"));
+    CHECK(IniSet(b, &n, INI_CAP, "New", "K", "5", 1) && is("[Video]\r\nA = 7\r\nB = 2\r\nC = 3\r\n\r\n[UI]\r\nT = 0\r\n[New]\r\nK = 5\r\n"));
+    set("[Video]"); CHECK(IniSet(b, &n, INI_CAP, "Video", "A", "1", 1) && is("[Video]\r\nA = 1\r\n"));
+    set("[UI]\nT = 0"); CHECK(IniSet(b, &n, INI_CAP, "Video", "A", "1", 1) && is("[UI]\nT = 0\r\n[Video]\r\nA = 1\r\n"));
+    set(""); CHECK(IniSet(b, &n, INI_CAP, "Video", "A", "1", 1) && is("[Video]\r\nA = 1\r\n"));
+    set("[Video]\r\nA = 1\r\n"); CHECK(!IniSet(b, &n, n + 1, "Video", "A", "12", 2) && is("[Video]\r\nA = 1\r\n"));
+    CHECK(IniSet(b, &n, n + 2, "Video", "A", "12", 2) && is("[Video]\r\nA = 12\r\n"));
+    CHECK(!IniSet(b, &n, n + 3, "Video", "Zz", "1", 1) && is("[Video]\r\nA = 12\r\n"));
+    // что переключается
+    auto sw = [](const char* s, const char* k) { return IniSwitched(s, (int)strlen(s), k, (int)strlen(k)); };
+    CHECK(sw("Video", "Sight") && sw("Optimize", "x") && sw("Comeback", "HideCats") && !sw("Video", "SoundQuality") && !sw("Comeback", "UIScale"));
+    CHECK(!sw("Info", "card") && !sw("Audio", "SoundVol") && !sw("UI", "Theme") && !sw("VoiceChat", "BroadcastMode"));
+    // сравнение значений
+    CHECK(eqv("75.000000", "75") && eqv("1.50", "1.5") && eqv("-2.0", "-2") && eqv("abc", "ABC") && eqv("", ""));
+    CHECK(!eqv("10", "1") && !eqv("1.5", "1") && !eqv("0", "") && !eqv("100", "1") && !eqv("1.2.0", "1.2") && !eqv(".0", ""));
+    CHECK(same("[Video]\nB=2\nA=1.000\n", "[Video]\nA = 1\nB = 2\n"));                           // порядок и формат не важны
+    CHECK(same("[Video]\nA=1\nB=2\n[Optimize]\nC=1\n", "[Video]\nA=1\n"));                        // лишнее в игре не мешает
+    CHECK(!same("[Video]\nA=1\n", "[Video]\nA=1\nB=2\n") && !same("[Optimize]\nA=1\n", "[Video]\nA=1\n"));
+    CHECK(!same("[Video]\nA=1\n", "[Audio]\nA=1\n") && !same("[Video]\nA=1\n", ""));
+    CHECK(!eqv("1", "10") && same("[Video]\nA=1\n", "[Video]\n; B=2\nA=1\n"));          // комментарий — не настройка
+    // перенос
+    set(INI_MIN);
+    char t[INI_CAP]; int tn = (int)sizeof(INI_USUAL) - 1; memcpy(t, INI_USUAL, tn);
+    CHECK(!same(INI_MIN, INI_USUAL) && !same(INI_USUAL, INI_MIN));
+    CHECK(IniMergeGfx(b, &n, INI_CAP, t, tn) && IniSameGfx(b, n, t, tn));
+    CHECK(IniFind(b, n, "Audio", "SoundVol", &at, &len) && len == 1 && b[at] == '0');          // звук остался от минимальной
+    CHECK(IniFind(b, n, "Video", "SoundQuality", &at, &len) && b[at] == '2');
+    CHECK(IniFind(b, n, "Video", "RenderWid", &at, &len) && len == 4 && !memcmp(b + at, "1600", 4));
+    set(INI_MIN); CHECK(IniMergeGfx(b, &n, INI_CAP, INI_MIN, (int)sizeof(INI_MIN) - 1) && is(INI_MIN));   // нечего менять — байт в байт
+    set("[Video]\r\nSight = 0\r\n"); CHECK(IniMergeGfx(b, &n, INI_CAP, t, tn) && IniSameGfx(b, n, t, tn));   // дописывает недостающее
+    set("[Video]\r\nSight = 0\r\n"); CHECK(!IniMergeGfx(b, &n, 200, t, tn) && n < 200);
+    set(INI_MIN); CHECK(!IniMergeGfx(b, &n, INI_CAP, "[UI]\nTheme=1\n", 13));
+    // таблица: ровно все настройки обоих шаблонов, кроме видеокарты
+    CHECK(GP_COUNT == 76);
+    for (int k = 0; k < 2; ++k) {
+        const char* src = k ? INI_USUAL : INI_MIN; const int sn = IniLen(src);
+        IniLine l; l.sec = 0; l.secN = 0; int keys = 0;
+        for (int p = 0; IniNext(src, sn, p, &l); p = l.next) {
+            if (!l.keyN || IniEqA(src + l.sec, l.secN, "Info")) continue;
+            ++keys;
+            int hits = 0; char sec[32], key[64]; IniNames(src, l, sec, key);
+            for (int i = 0; i < GP_COUNT; ++i) {
+                const GParam& g = GPARAMS[i];
+                if (!strcmp(g.sec, sec) && !strcmp(g.key, key)) ++hits;
+                if (g.kind == K_RES && !strcmp(sec, "Video") && !strcmp(key, "RenderHei")) ++hits;
+            }
+            CHECK(hits == 1);
+        }
+        CHECK(keys == GP_COUNT + 1);                                          // размер — два ключа в одной строке
+        for (int i = 0; i < GP_COUNT; ++i) {
+            const GParam& g = GPARAMS[i];
+            int at2, len2, v;
+            CHECK(IniFind(src, sn, g.sec, g.key, &at2, &len2));
+            if (g.kind == K_RO) continue;
+            CHECK(GpGet(g, g.key, src, sn, &v));
+            if (g.kind == K_SW) CHECK(v == 0 || v == 1);
+            if (g.kind == K_SL || g.kind == K_SLI) CHECK(v >= g.mn && v <= g.mx && (v - g.mn) % g.step == 0 && (g.mx - g.mn) % g.step == 0);
+            if (g.kind == K_CH) { wchar_t o[64]; CHECK(GpOpt(g.opts, v, o, 64) && GpOpt(g.opts, g.mx, o, 64) && !GpOpt(g.opts, g.mx + 1, o, 64)); }
+            // запись того же значения не меняет смысл
+            char c[INI_CAP]; int cn = sn; memcpy(c, src, sn);
+            CHECK(GpPut(g, g.key, c, &cn, INI_CAP, v));
+            int a3, l3; CHECK(IniFind(c, cn, g.sec, g.key, &a3, &l3) && IniValEq(c + a3, l3, src + at2, len2));
+        }
+    }
+    int rows[GP_COUNT], sum = 0;
+    for (int pg = 0; pg < GP_PAGES; ++pg) sum += GpPage(pg, rows);
+    CHECK(sum == GP_COUNT && GpPage(GP_VIDEO, rows) == 20 && GpPage(GP_OPT, rows) == 22 && GpPage(GP_FUNC, rows) == 22);
+    for (int i = 0; i < GP_COUNT; ++i)                                        // шаблон правит только то, что переключается
+        CHECK(IniSwitched(GPARAMS[i].sec, IniLen(GPARAMS[i].sec), GPARAMS[i].key, IniLen(GPARAMS[i].key)) == (GPARAMS[i].page <= GP_FUNC));
+    // числа
+    int v;
+    CHECK(GpParse("12", 2, F_INT, &v) && v == 12 && GpParse("-1", 2, F_INT, &v) && v == -1 && GpParse("75.000000", 9, F_FLT, &v) && v == 75);
+    CHECK(GpParse("1.250000", 8, F_PCT, &v) && v == 125 && GpParse("1", 1, F_PCT, &v) && v == 100 && GpParse("0.5", 3, F_PCT, &v) && v == 50);
+    CHECK(!GpParse("", 0, F_INT, &v) && !GpParse("-", 1, F_INT, &v) && !GpParse("a", 1, F_INT, &v) && !GpParse("1a", 2, F_INT, &v) && !GpParse("1.x", 3, F_INT, &v));
+    CHECK(GpParse("2147483647", 10, F_INT, &v) && v == 2147483647 && !GpParse("2147483648", 10, F_INT, &v) && !GpParse("99999999999999999999", 20, F_INT, &v) && !GpParse("30000000", 8, F_PCT, &v));
+    char o[24];
+    auto fm = [&](int f, int x, const char* e) { int l = GpFormat(o, f, x); return l == (int)strlen(e) && !memcmp(o, e, l); };
+    CHECK(fm(F_INT, 0, "0") && fm(F_INT, -12, "-12") && fm(F_INT, 2147483647, "2147483647") && fm(F_FLT, 75, "75.000000"));
+    CHECK(fm(F_PCT, 100, "1.000000") && fm(F_PCT, 125, "1.250000") && fm(F_PCT, 0, "0.000000") && fm(F_PCT, 5, "0.050000") && fm(F_PCT, -3, "0.000000"));
+    // ползунки
+    GParam s = GPARAMS[0]; s.kind = K_SL; s.mn = 0; s.mx = 100; s.step = 5;
+    CHECK(GpSlide(s, -10, 200) == 0 && GpSlide(s, 0, 200) == 0 && GpSlide(s, 200, 200) == 100 && GpSlide(s, 999, 200) == 100 && GpSlide(s, 100, 200) == 50 && GpSlide(s, 4, 200) == 0 && GpSlide(s, 6, 200) == 5);
+    CHECK(GpKnob(s, 0, 200) == 0 && GpKnob(s, 50, 200) == 100 && GpKnob(s, 100, 200) == 200 && GpKnob(s, -5, 200) == 0 && GpKnob(s, 500, 200) == 200);
+    s.kind = K_SLI; s.mx = 2; s.step = 1;
+    CHECK(GpSlide(s, 0, 100) == 2 && GpSlide(s, 100, 100) == 0 && GpSlide(s, 50, 100) == 1 && GpKnob(s, 0, 100) == 100 && GpKnob(s, 2, 100) == 0);
+    s.kind = K_SL; s.mn = 3; s.mx = 3; s.step = 0; CHECK(GpSlide(s, 5, 0) == 3 && GpKnob(s, 3, 100) == 0);
+    wchar_t w[64];
+    CHECK(GpOpt(L"a|bb|c", 1, w, 64) && !wcscmp(w, L"bb") && GpOpt(L"a|bb|c", 2, w, 64) && !wcscmp(w, L"c") && !GpOpt(L"a|bb|c", 3, w, 64) && !GpOpt(L"a", -1, w, 64) && !GpOpt(L"", 0, w, 64));
+    CHECK(GpOpt(L"abcdef", 0, w, 4) && !wcscmp(w, L"abc"));
+    CHECK(GpResIndex(1024, 768) == 1 && GpResIndex(1600, 900) == 8 && GpResIndex(1024, 769) == -1 && GpResIndex(1, 1) == -1);
 }
 }
 
@@ -282,6 +409,7 @@ static void test_dup_logic() {
 int main() {
     test_dup_logic();
     gfx::test();
+    ed::test();
     dupt::test();
     memset(g_acc, 0, sizeof g_acc); g_accN = 0; g_noDup = true;
     int closed[200];
