@@ -5219,7 +5219,7 @@ static void OpenLaunch(HWND owner) {
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
     PutW(p, 49);
-    PutW(p, 0); PutW(p, 0); PutW(p, 380); PutW(p, 390);
+    PutW(p, 0); PutW(p, 0); PutW(p, 564); PutW(p, 292);
     PutW(p, 0); PutW(p, 0);
     PutS(p, L"Запуск аккаунтов");
     PutW(p, 8); PutS(p, L"MS Shell Dlg");
@@ -5262,30 +5262,30 @@ static void OpenLaunch(HWND owner) {
     PutItem(p, buf, LBL, 196, 159, 176, 33, IDC_LA_H9, 0x0082,
             L"Замок справа от поля: закрыт — поле не редактируется, замер и расчёт его не меняют, но учитывают. Замки запоминаются.");
     PutItem(p, buf, LBL, 196, 194, 176, 28, IDC_LA_INFO, 0x0082, L"");
-    // ----- внизу на всю ширину: шаг 2 -----
-    PutItem(p, buf, SEC, 8, 232, 364, 10, IDC_LA_SEC4, 0x0082, L"2. Автоматический расчёт: «Аккаунтов в пачке» и «Интервал»");
-    PutItem(p, buf, LBL, 8, 248, 86, 10, 0xFFFF, 0x0082, L"Аккаунтов в пачке:");
-    PutItem(p, buf, EDT | ES_NUMBER, 96, 245, 26, 13, IDC_LA_N, 0x0081, L"");
-    PutItem(p, buf, LKB, 126, 245, 14, 13, IDC_LK_BASE + 0, 0x0080, L"");
-    PutItem(p, buf, LBL, 196, 248, 118, 10, 0xFFFF, 0x0082, L"Интервал запусков, с:");
-    PutItem(p, buf, EDT | ES_NUMBER, 316, 245, 30, 13, IDC_LA_DELAY, 0x0081, L"");
-    PutItem(p, buf, LKB, 354, 245, 14, 13, IDC_LK_BASE + 1, 0x0080, L"");
-    PutItem(p, buf, LBL, 8, 265, 86, 10, 0xFFFF, 0x0082, L"Макс. открытых окон:");
-    PutItem(p, buf, EDT | ES_NUMBER, 96, 262, 26, 13, IDC_LA_MAXOPEN, 0x0081, L"");
-    PutItem(p, buf, BTN, 196, 261, 176, 14, IDC_LA_MODE, 0x0080, L"");
-    PutItem(p, buf, LBL, 8, 278, 364, 27, IDC_LA_H7, 0x0082, L"");
-    PutItem(p, buf, BTN, 8, 306, 84, 15, IDC_LA_CALC, 0x0080, L"По ПК");
-    PutItem(p, buf, LBL, 98, 305, 274, 29, IDC_LA_H5, 0x0082,
+    // ----- третья колонка: шаг 2 (три колонки, чтобы окно помещалось по высоте при масштабе 125%) -----
+    PutItem(p, buf, SEC, 380, 6, 176, 10, IDC_LA_SEC4, 0x0082, L"2. Автоматический расчёт");
+    PutItem(p, buf, LBL, 380, 20, 116, 10, 0xFFFF, 0x0082, L"Аккаунтов в пачке:");
+    PutItem(p, buf, EDT | ES_NUMBER, 500, 18, 30, 13, IDC_LA_N, 0x0081, L"");
+    PutItem(p, buf, LKB, 538, 18, 14, 13, IDC_LK_BASE + 0, 0x0080, L"");
+    PutItem(p, buf, LBL, 380, 36, 116, 10, 0xFFFF, 0x0082, L"Интервал запусков, с:");
+    PutItem(p, buf, EDT | ES_NUMBER, 500, 34, 30, 13, IDC_LA_DELAY, 0x0081, L"");
+    PutItem(p, buf, LKB, 538, 34, 14, 13, IDC_LK_BASE + 1, 0x0080, L"");
+    PutItem(p, buf, LBL, 380, 52, 116, 10, 0xFFFF, 0x0082, L"Макс. открытых окон:");
+    PutItem(p, buf, EDT | ES_NUMBER, 500, 50, 30, 13, IDC_LA_MAXOPEN, 0x0081, L"");
+    PutItem(p, buf, BTN, 380, 66, 176, 14, IDC_LA_MODE, 0x0080, L"");
+    PutItem(p, buf, LBL, 380, 83, 176, 62, IDC_LA_H7, 0x0082, L"");
+    PutItem(p, buf, BTN, 380, 148, 176, 15, IDC_LA_CALC, 0x0080, L"По ПК");
+    PutItem(p, buf, LBL, 380, 165, 176, 42, IDC_LA_H5, 0x0082,
             L"Меняет: «Аккаунтов в пачке» и «Интервал» (кроме закрытых замком). По железу: ядра, вся ОЗУ, диск; "
             L"не зависит от запущенных программ. Берёт поля шага 1.");
-    PutItem(p, buf, BTN, 8, 336, 84, 15, IDC_LA_CALC2, 0x0080, L"По нагрузке");
-    PutItem(p, buf, LBL, 98, 335, 274, 29, IDC_LA_H6, 0x0082,
+    PutItem(p, buf, BTN, 380, 209, 176, 15, IDC_LA_CALC2, 0x0080, L"По нагрузке");
+    PutItem(p, buf, LBL, 380, 226, 176, 42, IDC_LA_H6, 0x0082,
             L"Меняет: «Аккаунтов в пачке» и «Интервал» (кроме закрытых замком). Берёт загрузку ЦП и свободную ОЗУ "
             L"в момент нажатия и считает их постоянными. Резерв не нужен.");
-    PutItem(p, buf, LBL, 8, 366, 236, 22, IDC_LA_ORDER, 0x0082,
+    PutItem(p, buf, LBL, 8, 240, 364, 20, IDC_LA_ORDER, 0x0082,
             L"Порядок: шаг 1 — один раз (или впишите числа сами), потом шаг 2. Нужное вам значение закройте замком.");
-    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 252, 369, 58, 15, IDOK, 0x0080, L"Сохранить");
-    PutItem(p, buf, BTN, 314, 369, 58, 15, IDCANCEL, 0x0080, L"Отмена");
+    PutItem(p, buf, BTN | WS_GROUP | (dk ? 0 : BS_DEFPUSHBUTTON), 434, 272, 58, 15, IDOK, 0x0080, L"Сохранить");
+    PutItem(p, buf, BTN, 498, 272, 58, 15, IDCANCEL, 0x0080, L"Отмена");
     DialogBoxIndirectParamW(g_hInst, reinterpret_cast<LPCDLGTEMPLATEW>(buf), owner, LaProc,
                             reinterpret_cast<LPARAM>(&c));
 }
