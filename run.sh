@@ -135,6 +135,7 @@ if k == "queue":
     w("tpl_extract.inc", cut("static const char INI_MIN[]", "// ---------- мелкие помощники"))
     w("dup_extract.inc", cut("// >>> DUP", "// <<< DUP"))
     w("seen_extract.inc", cut("// >>> SEEN", "// <<< SEEN"))
+    w("key2_extract.inc", cut("// >>> KEY2", "// <<< KEY2"))
     w("queue_extract.inc", cut("static DWORD g_lqNextAt, g_lqLast;", "// ---------- подбор числа окон и задержки ----------"))
 if k == "next":
     w("next_extract.inc", cut("// ---------- следующее окно ----------", "// ---------- меню в трее ----------"))

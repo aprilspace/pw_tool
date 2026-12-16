@@ -258,6 +258,9 @@ SUITES['launch'] = [
 ("if (v[i] == L'|' && v[i + 1] == L'1') a.lock = 1;", "if (v[i] == L'|') a.lock = 1;"),
 ("if (v[i] == L'|' && v[i + 1] == L'1') a.lock = 1;", '(void)0;'),
 ("while (v[i] && v[i] != L'|') ++i;                   // ник длиннее", '(void)0;                   // ник длиннее'),
+('        if (g_inGame[idx[m]]) Cat(cand, LA_LBL, L" (в игре)");', '        (void)0;'),
+('        if (g_inGame[idx[m]]) Cat(cand, LA_LBL, L" (в игре)");', '        if (!g_inGame[idx[m]]) Cat(cand, LA_LBL, L" (в игре)");'),
+('CmpNoCase(g_acc[i].login, login) == 0) g_inGame[i] = true;', 'CmpNoCase(g_acc[i].login, login) != 0) g_inGame[i] = true;'),
 ]
 SUITES['info'] = [
 
@@ -381,6 +384,10 @@ SUITES['hist'] = [
 ("int i = DoneFind(file);\n    if (i < 0) return false;","int i = DoneFind(file);\n    if (i < 0) return true;"),
 ("if (!login[0]) return -1;\n    for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].login, login) == 0) return i;","for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].login, login) == 0) return i;"),
 ("if (CmpNoCase(g_acc[i].login, login) == 0) return i;\n    return -1;","if (CmpNoCase(g_acc[i].login, login) != 0) return i;\n    return -1;"),
+('sub == 3 ? L"Закрыто без отметки" : L"Убито по F12"', 'L"Убито по F12"'),
+('c.sub == 3 ? L"F10" : L"F12"', 'L"F12"'),
+('    else if (c.sub == 3) ++u->nomark;\n', ''),
+('    if (u.nomark) HistSumPart', '    if (0) HistSumPart'),
 ]
 SUITES['queue'] = [
 
@@ -585,6 +592,30 @@ SUITES['queue'] = [
 ('if (nd == n) {\n            wchar_t d[300];', 'if (nd > 0) {\n            wchar_t d[300];'),
 ('if (kind == 4) g_rsN = 0;', 'g_rsN = 0;'),
 ('if (kind == 4) g_rsN = 0;', '(void)0;'),
+('if (a < 0 || a >= g_accN || *n < 0 || *n >= MAX_ACC) return false;', 'if (a < 0 || a >= g_accN || *n < 0) return false;'),
+('if (a < 0 || a >= g_accN || *n < 0 || *n >= MAX_ACC) return false;', 'if (a < 0 || *n < 0 || *n >= MAX_ACC) return false;'),
+('if (list[i] == a) return false;', 'if (0) return false;'),
+('if (front) { for (int i = *n; i > 0; --i) list[i] = list[i - 1]; at = 0; }', 'if (0) { for (int i = *n; i > 0; --i) list[i] = list[i - 1]; at = 0; }'),
+('for (int i = g_lqPos; i < g_lqN; ++i) if (g_lq[i] == a) return false;\n    if (g_lqN >= MAX_ACC && g_lqPos > 0) {', 'for (int i = 0; i < g_lqN; ++i) if (g_lq[i] == a) return false;\n    if (g_lqN >= MAX_ACC && g_lqPos > 0) {'),
+('for (int i = g_lqPos; i < g_lqN; ++i) if (g_lq[i] == a) return false;\n    if (g_lqN >= MAX_ACC && g_lqPos > 0) {', 'if (g_lqN >= MAX_ACC && g_lqPos > 0) {'),
+('    if (g_lqN >= MAX_ACC && g_lqPos > 0) {\n        for (int i = g_lqPos; i < g_lqN; ++i) { g_lq[i - g_lqPos] = g_lq[i]; g_lqTag[i - g_lqPos] = g_lqTag[i]; }\n        g_lqN -= g_lqPos;\n        g_lqPos = 0;\n    }\n    if (g_lqN >= MAX_ACC) return false;', '    if (0) {\n        for (int i = g_lqPos; i < g_lqN; ++i) { g_lq[i - g_lqPos] = g_lq[i]; g_lqTag[i - g_lqPos] = g_lqTag[i]; }\n        g_lqN -= g_lqPos;\n        g_lqPos = 0;\n    }\n    if (g_lqN >= MAX_ACC) return false;'),
+('        at = g_lqPos;\n    }\n    g_lq[at] = a;', '        at = 0;\n    }\n    g_lq[at] = a;'),
+('for (int i = g_lqN; i > g_lqPos; --i) { g_lq[i] = g_lq[i - 1]; g_lqTag[i] = g_lqTag[i - 1]; }', 'for (int i = g_lqN; i > g_lqPos; --i) { g_lq[i] = g_lq[i - 1]; }'),
+('    g_lqTag[at] = 0;\n    ++g_lqN;', '    g_lqTag[at] = 1;\n    ++g_lqN;'),
+('    if (g_sess == 2 && g_rsN > 0) {                          // пауза', '    if (g_sess == 2) {                          // пауза'),
+('        SessSave();\n        return 1;\n    }\n    if (g_sess != 1) return 0;', '        return 1;\n    }\n    if (g_sess != 1) return 0;'),
+('    if (g_sess != 1) return 0;\n    if (g_lqOn)', '    if (g_lqOn)'),
+('return QReturn(a, g_requeueFront) ? 1 : 2;', 'return QReturn(a, g_requeueFront) ? 2 : 1;'),
+('    g_rsN = 0;\n    g_lqOn = true;\n    g_lqHold = false;\n    g_lqLimit = true;', '    g_rsN = 0;\n    g_lqOn = true;\n    g_lqHold = false;\n    g_lqLimit = false;'),
+('    g_lqNextAt = QNextAt(GetTickCount());\n    if (g_minGfx) SetMinGraphics();', '    g_lqNextAt = GetTickCount();\n    if (g_minGfx) SetMinGraphics();'),
+('    if (g_minGfx) SetMinGraphics();\n    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);\n    return 1;', '    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);\n    return 1;'),
+('    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);\n    return 1;\n}', '    return 1;\n}'),
+('    g_lqN = g_lqPos = 0;                                     // все окна уже были запущены', '    g_lqPos = 0;                                     // все окна уже были запущены'),
+('now - k.last < 1500u', 'now - k.last <= 1500u'),
+('    k.down = true;\n    k.last = now;\n    return fresh;', '    k.down = true;\n    return fresh;'),
+('    k.down = true;\n    k.last = now;\n    return fresh;', '    k.down = true;\n    k.last = now;\n    return true;'),
+('    k.ours = false;\n    return ours;', '    return ours;'),
+('    const bool ours = k.ours;\n    k.down = false;', '    const bool ours = k.ours;\n    k.down = true;'),
 ]
 SUITES['next'] = [
 

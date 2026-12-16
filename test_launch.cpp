@@ -381,6 +381,14 @@ static void test_fit() {
     int prev = 0;
     for (int w = 10; w < 400; w += 10) { FitLogins(out, LA_LBL, L"P: ", idx, 5, w, meas7); int cnt = 0; for (wchar_t* p = out; *p; ++p) if (*p == L',') ++cnt;
         CHECK(cnt >= prev - 0); prev = cnt; }
+    // «в игре» в подписи пачки
+    reset(); for (int i = 0; i < 5; ++i) { wchar_t f[16]; swprintf(f, 16, L"n%d.bat", i); addAcc(names[i], f); }
+    memset(g_inGame, 0, sizeof g_inGame); MarkInGame(L""); CHECK(!g_inGame[0] && !g_inGame[1]);
+    MarkInGame(L"BETA"); CHECK(!g_inGame[0] && g_inGame[1] && !g_inGame[2]); MarkInGame(L"nobody"); CHECK(!g_inGame[2]);
+    FitLogins(out, LA_LBL, L"P: ", idx, 5, 10000, meas7); CHECK(eqw(out, L"P: alpha, beta (в игре), gamma&&x, delta, eps"));
+    addAcc(L"BETA", L"n9.bat"); MarkInGame(L"beta"); CHECK(g_inGame[5]);                  // два аккаунта с одним логином
+    memset(g_inGame, 0, sizeof g_inGame);
+    FitLogins(out, LA_LBL, L"P: ", idx, 5, 10000, meas7); CHECK(eqw(out, L"P: alpha, beta, gamma&&x, delta, eps"));
     // длинные логины не ломают буфер
     reset(); wchar_t lg[32]; for (int i = 0; i < 31; ++i) lg[i] = L'W'; lg[31] = 0;
     for (int i = 0; i < 20; ++i) { wchar_t f[16]; swprintf(f, 16, L"w%d.bat", i); addAcc(lg, f); }

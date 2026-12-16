@@ -1,5 +1,6 @@
 // main.cpp — трей-программа для elementclient.exe
 //   * F12 — завершает процесс активного окна (освобождает ОЗУ сразу)
+//   * F10 — то же для окна игры, но без отметки «проработано»; в умном запуске аккаунт возвращается в очередь
 //   * Alt+Ё (можно сменить в трее) — следующее окно игры по кругу в порядке запуска
 //   * F11 — переключает графику: в userdata\SystemSettings.ini переносятся настройки графики из шаблона
 //           SystemSettings_minimal.ini или SystemSettings_usual.ini (видеокарта, звук и интерфейс не меняются)
@@ -55,6 +56,7 @@ static const wchar_t* const TARGET_EXE = L"elementclient.exe";
 static const unsigned char  CORES[]    = { 0, 1, 2, 3 };   // ядра для клиентов
 static const UINT           AFFINITY_MS = 12000;           // как часто искать новые окна, мс
 static const DWORD          KILL_VK     = VK_F12;          // клавиша убийства активного окна
+static const DWORD          KILL2_VK    = VK_F10;          // то же для окна игры, но без отметки «проработано»
 static const UINT           GFX_VK      = VK_F11;          // клавиша переключения графики
 #define MAX_CLIENTS 32
 #define NUM_CORES   ((int)sizeof(CORES))
@@ -133,6 +135,8 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_EXHINT   139      // серое пояснение под ней
 #define IDC_NODUP    670      // галочка «Не запускать уже запущенный аккаунт»
 #define IDC_NDHINT   671      // серое пояснение под ней
+#define IDC_REQ      672      // кнопка «Закрытые по F10: в начало / в конец очереди»
+#define IDC_RQHINT   673      // серое пояснение под ней
 #define IDC_NMODE    146      // кнопка «Подпись в трее: …» в настройках
 #define IDC_GFXT     148      // кнопка «Шаблоны графики...» в настройках
 #define IDC_NMHINT   147      // серое пояснение под ней
@@ -746,7 +750,7 @@ static void RearmHook();
 static void HistLog(int type, int sub, int batch, int cnt, const wchar_t* login, const wchar_t* file);   // история запусков (ниже)
 static void HistKillOther(const wchar_t* exe);
 static void TrkLogin(DWORD pid, wchar_t* out);
-static void TrkKilled(const wchar_t* login);
+static void TrkKilled(const wchar_t* login, bool noMark);
 
 // Зависшие окна игры (для случая, когда призрак не удалось сопоставить с настоящим окном штатно)
 struct HungGames { RECT ref; bool hasRef; int n; DWORD pid[8]; RECT rc[8]; };
@@ -824,7 +828,7 @@ static void KillTargetFocus();
 static void KillTargetVerify();
 
 // Завершает процесс; true — TerminateProcess принят. После вызова ждёт до 0,5 с и пишет в журнал результат.
-static bool KillPid(HWND w, DWORD pid) {
+static bool KillPid(HWND w, DWORD pid, bool noMark) {
     g_lastProtected = false;
     g_kt = false;
     const DWORD acc = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
@@ -849,6 +853,8 @@ static bool KillPid(HWND w, DWORD pid) {
     }
     if (!named) {
         LogKill("unknown process", w, pid, NULL, GetLastError());   // не опознали: не трогаем
+    } else if (noMark && !game) {
+        LogMsg("F10: not a game process, skipped");               // F10 закрывает только игру
     } else if (IsProtectedName(name)) {
         g_lastProtected = true;
         LogKill("protected process", w, pid, name, 0);
@@ -862,7 +868,7 @@ static bool KillPid(HWND w, DWORD pid) {
         LogBuf l;
         l.n = 0;
         if (dead) {
-            LbAdd(l, "F12: killed pid=");
+            LbAdd(l, noMark ? "F10: killed pid=" : "F12: killed pid=");
         } else {
             LbAdd(l, "F12: TerminateProcess accepted but process still alive after 0.5s (stuck in kernel/IO?) pid=");
         }
@@ -870,7 +876,7 @@ static bool KillPid(HWND w, DWORD pid) {
         LbAdd(l, " exe=");
         LbAddW(l, name);
         LogOut(l);
-        if (game) TrkKilled(klog); else HistKillOther(name);   // история; у отслеживаемого окна ставится «проработано»
+        if (game) TrkKilled(klog, noMark); else HistKillOther(name);   // история; после F12 у окна ставится «проработано»
         RearmHook();                              // ожидание и запись истории могли задержать ответ хуку
     }
     CloseHandle(h);
@@ -879,21 +885,46 @@ static bool KillPid(HWND w, DWORD pid) {
 
 // Завершает процесс окна, которое было в фокусе в момент нажатия F12. Если окно — призрак или фокуса нет
 // и штатно процесс не определился/не завершился, ищем зависшее окно игры сами.
-static void KillWindow(HWND w) {
+static void KillWindow(HWND w, bool noMark = false) {
     wchar_t cls[8];
     cls[0] = 0;
     bool ghost = w && GetClassNameW(w, cls, 8) && EqNoCase(cls, L"Ghost");
     DWORD self = GetCurrentProcessId();
     DWORD pid = TargetPid(w);
     if (pid == self) return;
-    if (pid && KillPid(w, pid)) return;
+    if (pid && KillPid(w, pid, noMark)) return;
     if (w && !ghost && pid && !g_lastProtected) return;   // обычное окно игры/другой программы: запасной поиск не нужен
     DWORD fb = HungGamePid(ghost ? w : NULL);
     if (fb && fb != pid && fb != self) {
-        KillPid(w, fb);
+        KillPid(w, fb, noMark);
     } else if (!fb) {
         LogKill(ghost ? "ghost: real hung game window not found" : "no foreground window, no hung game window", w, pid, NULL, 0);
     }
+}
+
+static bool IsGamePid(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h && GetLastError() == ERROR_ACCESS_DENIED && !g_dbgTried) {
+        EnableDebugPriv();
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    }
+    if (!h) return false;
+    wchar_t name[MAX_PATH];
+    const bool game = ExeName(h, name) && EqNoCase(name, TARGET_EXE);
+    CloseHandle(h);
+    return game;
+}
+
+// Окно игры (в том числе «призрак» зависшего): только для него перехватывается F10, в других программах клавиша работает как обычно
+static bool IsGameTarget(HWND w) {
+    if (!w) return HungGamePid(NULL) != 0;
+    const DWORD pid = TargetPid(w);
+    if (pid && IsGamePid(pid)) return true;
+    wchar_t cls[8];
+    if (!GetClassNameW(w, cls, 8) || !EqNoCase(cls, L"Ghost")) return false;
+    DWORD own = 0;
+    GetWindowThreadProcessId(w, &own);
+    return pid == own && HungGamePid(w) != 0;            // настоящее окно не нашлось: есть зависшее окно игры
 }
 
 // ---------- раскидывание по ядрам ----------
@@ -989,12 +1020,42 @@ static void SetAffinityOn(bool on) {
     }
 }
 
-// ---------- хук клавиатуры (F12) ----------
+// Состояние второй клавиши закрытия (F10): ours — это нажатие забрано программой (его повторы и отпускание тоже)
+// >>> KEY2
+struct Key2 { bool down, ours; unsigned last; };
+static bool Key2Down(Key2& k, unsigned now) {            // true — новое нажатие, а не автоповтор
+    const bool fresh = !(k.down && now - k.last < 1500u);
+    k.down = true;
+    k.last = now;
+    return fresh;
+}
+static bool Key2Up(Key2& k) {                            // true — отпускание забрать вместе с нажатием
+    const bool ours = k.ours;
+    k.down = false;
+    k.ours = false;
+    return ours;
+}
+// <<< KEY2
+static Key2 g_key2;
+
+// ---------- хук клавиатуры (F12, F10) ----------
 // Только запоминает активное окно и отправляет сообщение своему окну: возвращается
 // мгновенно, поэтому Windows не отключает хук по таймауту. Убийство идёт уже в WndProc.
 static LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
         const KBDLLHOOKSTRUCT* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if (k->vkCode == KILL2_VK && !(k->flags & LLKHF_INJECTED)) {
+            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {          // F10 приходит как системная клавиша
+                if (Key2Down(g_key2, GetTickCount())) {
+                    HWND w = GetForegroundWindow();
+                    g_key2.ours = IsGameTarget(w);
+                    if (g_key2.ours) PostMessageW(g_hwnd, WM_KILL, (WPARAM)w, 1);
+                }
+                if (g_key2.ours) return 1;
+            } else if (Key2Up(g_key2)) {
+                return 1;
+            }
+        }
         if (k->vkCode == KILL_VK && !(k->flags & LLKHF_INJECTED)) {
             if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
                 DWORD now = GetTickCount();
@@ -1031,6 +1092,7 @@ static void SetKillOn(bool on) {
         if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = NULL; }
         UnregisterHotKey(g_hwnd, HK_KILL);
         g_keyDown = false;
+        Key2Up(g_key2);
         g_killOn  = false;
     }
 }
@@ -1853,6 +1915,7 @@ struct DarkCtx {
     int expand;              // галочка «Раскрывать пачки в верхнем меню» в окне настроек
     int nodup;               // галочка «Не запускать уже запущенный аккаунт» в окне настроек
     int nameMode;            // подпись аккаунтов в трее (0..2) в окне настроек
+    int requeue;             // закрытые по F10: 1 — в начало очереди
     const wchar_t* text;     // текст сообщения
     UINT icon;               // MB_ICONERROR / MB_ICONWARNING / MB_ICONQUESTION
     int ask;                 // 1 — окно с вопросом «Да / Нет»
@@ -2515,6 +2578,8 @@ static unsigned char g_lqTag[MAX_ACC]; // у записи очереди: 0 — 
 static bool g_lqHold;                  // очередь на паузе (таймер остановлен)
 static int  g_nameMode;                // подпись аккаунта в трее: 0 — ник, если нет — логин; 1 — только логин; 2 — ник (логин)
 static bool g_noDup = true;            // не запускать аккаунт, клиент которого уже есть (сравнение по логину)
+static bool g_requeueFront;            // умный запуск: закрытый по F10 аккаунт встаёт в начало очереди (иначе в конец)
+static bool g_inGame[MAX_ACC];         // клиент аккаунта сейчас открыт (заполняется при открытии меню трея)
 
 static int UtoW(wchar_t* out, unsigned v) {
     wchar_t t[12];
@@ -3169,6 +3234,12 @@ static void EscAcc(wchar_t* dst, int cap, const Acc& a) {
     EscAmp(dst, cap, t);
 }
 
+// Отмечает «в игре» все записи с этим логином
+static void MarkInGame(const wchar_t* login) {
+    if (!login[0]) return;
+    for (int i = 0; i < g_accN; ++i) if (CmpNoCase(g_acc[i].login, login) == 0) g_inGame[i] = true;
+}
+
 typedef int (*MeasureFn)(const wchar_t*);                   // ширина строки в пикселях
 
 // Подпись пачки: префикс + логины через запятую, сколько влезает в maxW пикселей; остальное — «…»
@@ -3181,6 +3252,7 @@ static void FitLogins(wchar_t* out, int cap, const wchar_t* prefix, const int* i
         CopyStr(cand, out, LA_LBL);
         if (added) Cat(cand, LA_LBL, L", ");
         EscAcc(cand, LA_LBL, g_acc[idx[m]]);
+        if (g_inGame[idx[m]]) Cat(cand, LA_LBL, L" (в игре)");
         CopyStr(chk, cand, LA_LBL + 8);
         if (m < n - 1) Cat(chk, LA_LBL + 8, L", …");
         if (added > 0 && meas(chk) > maxW) break;
@@ -3673,7 +3745,7 @@ static const wchar_t* HistTypeName(int type, int sub) {
     case HE_WIN:    return sub == 1 ? L"Запуск не удался" : L"Окно запущено";
     case HE_QUEUE:  return sub == 2 ? L"Умный запуск" : sub == 3 ? L"Запуск с аккаунта" : sub == 4 ? L"Запуск продолжен" : L"Пачка запущена";
     case HE_CANCEL: return sub == 2 ? L"Пауза умного запуска" : sub == 3 ? L"Умный запуск отменён" : sub == 4 ? L"Запуск прерван" : L"Запуск остановлен";
-    case HE_KILL:   return sub == 1 ? L"F12: другой процесс" : sub == 2 ? L"Убиты все окна игры" : L"Убито по F12";
+    case HE_KILL:   return sub == 1 ? L"F12: другой процесс" : sub == 2 ? L"Убиты все окна игры" : sub == 3 ? L"Закрыто без отметки" : L"Убито по F12";
     case HE_GONE:   return sub == 1 ? L"Окно не появилось" : L"Пропало само";
     case HE_MARK:   return sub == 1 ? L"Отметка снята" : L"Отмечено вручную";
     case HE_END:    return L"Умный запуск завершён";
@@ -3777,7 +3849,7 @@ static void HistFmtRow(wchar_t* out, int cap, const HEv* ev, const HStat& s, boo
         Cat(out, cap, L"—");
     } else {
         const HEv& c = ev[s.close];
-        const wchar_t* word = c.type == HE_GONE ? (c.sub == 1 ? L"не появилось" : L"пропало") : (c.sub == 2 ? L"убиты все" : L"F12");
+        const wchar_t* word = c.type == HE_GONE ? (c.sub == 1 ? L"не появилось" : L"пропало") : (c.sub == 2 ? L"убиты все" : c.sub == 3 ? L"F10" : L"F12");
         HistFmtAt(t, 48, word, c.t, nowT);
         Cat(out, cap, t);
     }
@@ -3793,13 +3865,14 @@ static void HistFmtRow(wchar_t* out, int cap, const HEv* ev, const HStat& s, boo
 }
 
 // Итог по аккаунтам (каждый считается один раз, по последнему заходу)
-struct HSum { int run, f12, all, gone, noshow, fail; };
+struct HSum { int run, f12, all, gone, noshow, fail, nomark; };
 static void HistSumAdd(HSum* u, const HEv* ev, const HStat& s) {
     if (s.win >= 0) { if (ev[s.win].sub == 0) ++u->run; else ++u->fail; }
     if (s.close < 0) return;
     const HEv& c = ev[s.close];
     if (c.type == HE_GONE) { if (c.sub == 1) ++u->noshow; else ++u->gone; }
     else if (c.sub == 2) ++u->all;
+    else if (c.sub == 3) ++u->nomark;
     else ++u->f12;
 }
 
@@ -3818,6 +3891,7 @@ static void HistFmtSum(wchar_t* out, int cap, const HSum& u) {
     if (u.all)    HistSumPart(out, cap, L", убиты все: ", u.all);
     if (u.noshow) HistSumPart(out, cap, L", не появилось: ", u.noshow);
     if (u.fail)   HistSumPart(out, cap, L", не удалось: ", u.fail);
+    if (u.nomark) HistSumPart(out, cap, L", без отметки: ", u.nomark);
 }
 
 // Очистка: файл > maxKb КБ ужимается до 3/4 лимита (запас, чтобы не переписывать при каждом событии); записи старше срока убираются,
@@ -3911,6 +3985,38 @@ static bool QMoveRun(int r, int dir) {
     return true;
 }
 
+// Возврат аккаунта a в список остатка (пауза): в начало или в конец; false — уже стоит или нет места
+static bool ListReturn(int* list, int* n, int a, bool front) {
+    if (a < 0 || a >= g_accN || *n < 0 || *n >= MAX_ACC) return false;
+    for (int i = 0; i < *n; ++i) if (list[i] == a) return false;
+    int at = *n;
+    if (front) { for (int i = *n; i > 0; --i) list[i] = list[i - 1]; at = 0; }
+    list[at] = a;
+    ++*n;
+    return true;
+}
+
+// То же для идущей очереди: «в начало» — перед первым ещё не запущенным
+static bool QReturn(int a, bool front) {
+    if (a < 0 || a >= g_accN) return false;
+    for (int i = g_lqPos; i < g_lqN; ++i) if (g_lq[i] == a) return false;
+    if (g_lqN >= MAX_ACC && g_lqPos > 0) {
+        for (int i = g_lqPos; i < g_lqN; ++i) { g_lq[i - g_lqPos] = g_lq[i]; g_lqTag[i - g_lqPos] = g_lqTag[i]; }
+        g_lqN -= g_lqPos;
+        g_lqPos = 0;
+    }
+    if (g_lqN >= MAX_ACC) return false;
+    int at = g_lqN;
+    if (front) {
+        for (int i = g_lqN; i > g_lqPos; --i) { g_lq[i] = g_lq[i - 1]; g_lqTag[i] = g_lqTag[i - 1]; }
+        at = g_lqPos;
+    }
+    g_lq[at] = a;
+    g_lqTag[at] = 0;
+    ++g_lqN;
+    return true;
+}
+
 // Убирает запись r из очереди; возвращает, сколько окон убрано (0 — записи нет)
 static int QDelRun(int r) {
     int st[MAX_ACC], ln[MAX_ACC];
@@ -3996,6 +4102,7 @@ static void LoadLaunch() {
     g_asked = false;
     g_minGfx = false;
     g_noDup = true;
+    g_requeueFront = false;
     g_expandTop = false;
     g_nameMode = 0;
     g_launchMode = 0;
@@ -4017,6 +4124,7 @@ static void LoadLaunch() {
     g_asked = GetPrivateProfileIntW(L"launch", L"asked", 0, g_ini) != 0;
     g_minGfx = GetPrivateProfileIntW(L"launch", L"mingfx", 0, g_ini) != 0;
     g_noDup = GetPrivateProfileIntW(L"launch", L"nodup", 1, g_ini) != 0;
+    g_requeueFront = GetPrivateProfileIntW(L"launch", L"requeue", 0, g_ini) == 1;
     g_expandTop = GetPrivateProfileIntW(L"launch", L"expandtop", 0, g_ini) != 0;
     v = (int)GetPrivateProfileIntW(L"launch", L"namemode", 0, g_ini);
     g_nameMode = (v >= 0 && v <= 2) ? v : 0;
@@ -4066,6 +4174,7 @@ static void SaveLaunch() {
     WritePrivateProfileStringW(L"launch", L"asked", g_asked ? L"1" : L"0", g_ini);
     WritePrivateProfileStringW(L"launch", L"mingfx", g_minGfx ? L"1" : L"0", g_ini);
     WritePrivateProfileStringW(L"launch", L"nodup", g_noDup ? L"1" : L"0", g_ini);
+    WritePrivateProfileStringW(L"launch", L"requeue", g_requeueFront ? L"1" : L"0", g_ini);
     WritePrivateProfileStringW(L"launch", L"expandtop", g_expandTop ? L"1" : L"0", g_ini);
     UtoW(num, (unsigned)(g_nameMode < 0 || g_nameMode > 2 ? 0 : g_nameMode));
     WritePrivateProfileStringW(L"launch", L"namemode", num, g_ini);
@@ -4739,6 +4848,28 @@ static void LaunchFrom(int pos) {
     int n = AllBatchIdx(idx);
     if (pos < 0 || pos >= n) return;
     LaunchStart(idx + pos, n - pos, true, 3);
+}
+
+// Умный запуск: аккаунт, закрытый без отметки (F10), возвращается в очередь. 0 — умного запуска нет, 1 — добавлен, 2 — уже стоит
+static int SessRequeue(int a) {
+    if (g_sess == 2 && g_rsN > 0) {                          // пауза: в запомненный остаток
+        if (!ListReturn(g_rs, &g_rsN, a, g_requeueFront)) return 2;
+        SessSave();
+        return 1;
+    }
+    if (g_sess != 1) return 0;
+    if (g_lqOn) return QReturn(a, g_requeueFront) ? 1 : 2;
+    g_lqN = g_lqPos = 0;                                     // все окна уже были запущены: очередь поднимается заново
+    if (!QReturn(a, g_requeueFront)) return 0;
+    g_rsN = 0;
+    g_lqOn = true;
+    g_lqHold = false;
+    g_lqLimit = true;
+    g_lqBlocked = false;
+    g_lqNextAt = QNextAt(GetTickCount());
+    if (g_minGfx) SetMinGraphics();
+    SetTimer(g_hwnd, TIMER_LAUNCH, 1000, NULL);
+    return 1;
 }
 
 // ---------- подбор числа окон и задержки ----------
@@ -6708,8 +6839,26 @@ static void TrkClosed(const wchar_t* file, DWORD now) {
     g_refOk = true;
 }
 
-// F12 убил окно игры: событие в историю, у отслеживаемого окна ставится «проработано» (окно закрыто намеренно)
-static void TrkKilled(const wchar_t* login) {
+// F10 убил окно игры: отметки нет, интервал в прогноз не берётся; в умном запуске аккаунт возвращается в очередь
+static void TrkDiscard(int t, int a, DWORD now) {
+    if (t >= 0) {
+        TrkRemove(t);
+        if (g_sess != 2) { g_refT = now; g_refOk = true; g_refFresh = true; }
+    }
+    int q = 0;
+    if (a >= 0 && InBatch(g_acc[a]) && !(g_marksOn && AccDone(a))) q = SessRequeue(a);
+    wchar_t msg[300];
+    if (a >= 0) NameLine(msg, 300, L"Закрыто без отметки: ", a, L"");
+    else CopyStr(msg, g_sess ? L"Закрыто без отметки. Логин не определён: в очередь не добавлено" : L"Закрыто без отметки", 300);
+    Cat(msg, 300, L"\n«Проработано» не поставлено");
+    if (q == 1) Cat(msg, 300, g_requeueFront ? L"\nВозвращён в начало очереди" : L"\nВозвращён в конец очереди");
+    else if (q == 2) Cat(msg, 300, L"\nУже стоит в очереди");
+    ShowToast(msg, 4000);
+    if (q == 1) SessPlateRefresh();
+}
+
+// F12 / F10 убили окно игры: событие в историю; после F12 у отслеживаемого окна ставится «проработано» (окно закрыто намеренно)
+static void TrkKilled(const wchar_t* login, bool noMark) {
     PendDrop(login);                                        // убитый аккаунт можно запускать сразу
     int t = -1, a = -1;
     wchar_t f[LA_FILE_LEN];
@@ -6717,7 +6866,8 @@ static void TrkKilled(const wchar_t* login) {
     if (login[0]) for (int i = 0; i < g_trkN; ++i) if (EqNoCase(g_trk[i].login, login)) { t = i; break; }
     if (t >= 0) { CopyStr(f, g_trk[t].file, LA_FILE_LEN); a = AccByFile(f); }
     else if (login[0]) a = AccByLogin(login);
-    HistLog(HE_KILL, 0, a >= 0 ? BatchOfIdx(a) + 1 : 0, 0, login, a >= 0 ? g_acc[a].file : NULL);
+    HistLog(HE_KILL, noMark ? 3 : 0, a >= 0 ? BatchOfIdx(a) + 1 : 0, 0, login, a >= 0 ? g_acc[a].file : NULL);
+    if (noMark) { TrkDiscard(t, a, GetTickCount()); return; }
     if (t >= 0) { TrkRemove(t); TrkClosed(f, GetTickCount()); }
 }
 
@@ -7093,7 +7243,7 @@ static void HiFill(HWND d, HiCtx* c, bool keepSel) {
     const unsigned nowT = NowLocalSec();
     wchar_t line[260];
     HSum sum;
-    sum.run = sum.f12 = sum.all = sum.gone = sum.noshow = sum.fail = 0;
+    sum.run = sum.f12 = sum.all = sum.gone = sum.noshow = sum.fail = sum.nomark = 0;
     if (c->mode == 0) {
         SendMessageW(lb, LB_SETTABSTOPS, 3, reinterpret_cast<LPARAM>(HI_TABS_EV));
         const unsigned from = HistPeriodFrom(c->period, nowT);
@@ -7586,6 +7736,8 @@ static void SaveSettings(HWND d) {
         g_marksOn = c->marks != 0;
         g_noDup = c->nodup != 0;
         if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"nodup", g_noDup ? L"1" : L"0", g_ini);
+        g_requeueFront = c->requeue != 0;
+        if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"requeue", g_requeueFront ? L"1" : L"0", g_ini);
         g_expandTop = c->expand != 0;
         if (g_ini[0]) WritePrivateProfileStringW(L"launch", L"expandtop", g_expandTop ? L"1" : L"0", g_ini);
         g_nameMode = (c->nameMode < 0 || c->nameMode > 2) ? 0 : c->nameMode;
@@ -8560,6 +8712,10 @@ static void NmRefresh(HWND d, const DarkCtx* c) {
     InvalidateRect(GetDlgItem(d, IDC_NMODE), NULL, TRUE);
 }
 
+static const wchar_t* RequeueLabel(int front) {
+    return front ? L"Закрытые по F10: в начало очереди" : L"Закрытые по F10: в конец очереди";
+}
+
 static const wchar_t* AutostartLabel() {
     return AutostartExists() ? L"Убрать из автозапуска" : L"Добавить в автозапуск";
 }
@@ -8575,6 +8731,7 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         { wchar_t rt[8]; FmtHM(rt, 8, g_resetMin); SetDlgItemTextW(d, IDC_RESET, rt); }
         SendDlgItemMessageW(d, IDC_RESET, EM_LIMITTEXT, 5, 0);
         NmRefresh(d, c);
+        SetDlgItemTextW(d, IDC_REQ, RequeueLabel(c->requeue));
         if (c->dark) {
             DarkInit(d, c);
             SendMessageW(d, DM_SETDEFID, IDOK, 0);       // у самодельных кнопок Enter = «Сохранить»
@@ -8587,7 +8744,7 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         }
         return TRUE;                              // фокус на поле ввода, текст выделен
     }
-    if (m == WM_CTLCOLORSTATIC && c && (GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_EXHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NMHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_AFFN || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NDHINT)) {   // серое пояснение
+    if (m == WM_CTLCOLORSTATIC && c && (GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_EXHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NMHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_AFFN || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_NDHINT || GetDlgCtrlID(reinterpret_cast<HWND>(l)) == IDC_RQHINT)) {   // серое пояснение
         HDC dc = reinterpret_cast<HDC>(w);
         if (c->dark) {
             SetTextColor(dc, RGB(150, 150, 150));
@@ -8669,6 +8826,13 @@ static INT_PTR CALLBACK DlgProc(HWND d, UINT m, WPARAM w, LPARAM l) {
         case IDC_NMODE:
             if (c) { c->nameMode = (c->nameMode + 1) % 3; NmRefresh(d, c); }
             return TRUE;
+        case IDC_REQ:
+            if (c) {
+                c->requeue = !c->requeue;
+                SetDlgItemTextW(d, IDC_REQ, RequeueLabel(c->requeue));
+                InvalidateRect(GetDlgItem(d, IDC_REQ), NULL, TRUE);
+            }
+            return TRUE;
         case IDC_TH_SYS: case IDC_TH_DARK: case IDC_TH_LIGHT:
             if (c) {
                 c->sel = LOWORD(w) - IDC_TH_SYS;
@@ -8723,6 +8887,7 @@ static void OpenSettings(HWND owner) {
     ctx.expand = g_expandTop ? 1 : 0;
     ctx.nodup = g_noDup ? 1 : 0;
     ctx.nameMode = g_nameMode;
+    ctx.requeue = g_requeueFront ? 1 : 0;
     ctx.text = NULL;
     ctx.icon = 0;
     ctx.ask = 0;
@@ -8733,7 +8898,7 @@ static void OpenSettings(HWND owner) {
     WORD* p = buf;
     PutD(p, DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     PutD(p, 0);
-    PutW(p, 29);                                  // число элементов
+    PutW(p, 31);                                  // число элементов
     PutW(p, 0); PutW(p, 0); PutW(p, 496); PutW(p, 292);   // две колонки; вёрстку проверяет bash run.sh layout
     PutW(p, 0); PutW(p, 0);                       // без меню, стандартный класс окна
     PutS(p, L"Настройки pw_tool");
@@ -8778,6 +8943,9 @@ static void OpenSettings(HWND owner) {
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 236, 122, 252, 15, IDC_NMODE, 0x0080, L"");      // текст по режиму ставит NmRefresh
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 140, 252, 34, IDC_NMHINT, 0x0082, L"");
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 180, 252, 48, IDC_AFFN, 0x0082, AFF_WARN);
+    PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 236, 232, 252, 15, IDC_REQ, 0x0080, L"");        // текст ставит RequeueLabel
+    PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 250, 252, 19, IDC_RQHINT, 0x0082,
+            L"Умный запуск: F10 закрывает окно игры без отметки «проработано» и возвращает аккаунт в очередь.");
     PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 380, 272, 52, 15, IDOK, 0x0080, L"Сохранить");
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 436, 272, 52, 15, IDCANCEL, 0x0080, L"Отмена");
     SetForegroundWindow(owner);
@@ -9041,12 +9209,26 @@ static void AddSingleItem(HMENU m, int i) {
     lab[0] = 0;
     Cat(lab, LA_LBL, L"Запуск: ");
     EscAcc(lab, LA_LBL, g_acc[i]);
+    if (g_inGame[i]) Cat(lab, LA_LBL, L"\tв игре");
     AppendMenuW(m, MF_STRING | ((g_marksOn && AccDone(i)) ? MF_CHECKED : 0), ID_ONE + i, lab);
+}
+
+// Кто сейчас «в игре»: логины из командных строк открытых клиентов; читаются только при открытии меню
+static void GameScan() {
+    for (int i = 0; i < MAX_ACC; ++i) g_inGame[i] = false;
+    DWORD pid[MAX_CLIENTS];
+    const int n = FindTargets(pid);
+    for (int j = 0; j < n; ++j) {
+        wchar_t lg[LA_LOGIN_LEN];
+        TrkLogin(pid[j], lg);
+        MarkInGame(lg);
+    }
 }
 
 // Верхний уровень: нескрытые пачки, отдельные батники, «Запустить все пачки»; подменю «Все пачки и аккаунты» — всё
 static void AddLaunchMenu(HMENU m) {
     if (g_accN <= 0) return;
+    GameScan();
     HFONT mf = NULL;
     HGDIOBJ of = NULL;
     g_mdc = CreateCompatibleDC(NULL);
@@ -9097,6 +9279,7 @@ static void AddLaunchMenu(HMENU m) {
                 AddNum(lab, LA_LBL, (unsigned)(k + 1));
                 Cat(lab, LA_LBL, L". ");
                 EscAcc(lab, LA_LBL, g_acc[allIdx[k]]);
+                if (g_inGame[allIdx[k]]) Cat(lab, LA_LBL, L"\tв игре");
                 AppendMenuW(fs, MF_STRING, ID_FROM + k, lab);
             }
             if (!AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)fs, L"Запустить начиная с...")) DestroyMenu(fs);
@@ -9190,7 +9373,7 @@ static void ShowMenu(HWND h) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AddLaunchMenu(m);
     AppendMenuW(m, MF_STRING | (g_affOn  ? MF_CHECKED : 0), ID_AFFINITY, L"Раскидывание по ядрам");
-    AppendMenuW(m, MF_STRING | (g_killOn ? MF_CHECKED : 0), ID_KILL,     L"Убийство по F12");
+    AppendMenuW(m, MF_STRING | (g_killOn ? MF_CHECKED : 0), ID_KILL,     L"Убийство по F12 и F10");
     AppendMenuW(m, MF_STRING | (g_gfxOn  ? MF_CHECKED : 0), ID_GFX,      L"Переключение графики по F11");
     AddNextMenu(m);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -9282,7 +9465,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_KILL:
-        if (g_killOn) KillWindow((HWND)w);
+        if (g_killOn) KillWindow((HWND)w, l == 1);
         Trim();
         return 0;
     case WM_HOTKEY:

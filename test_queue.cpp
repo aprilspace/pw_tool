@@ -45,15 +45,19 @@ static void HistLog(int type, int sub, int batch, int cnt, const wchar_t* login,
     if (g_hlN >= 300) return;
     g_hlType[g_hlN] = type; g_hlSub[g_hlN] = sub; g_hlBatch[g_hlN] = batch; g_hlCnt[g_hlN] = cnt; CopyStr(g_hlLogin[g_hlN], login ? login : L"", 32); ++g_hlN;
 }
+#include "key2_extract.inc"
+static int g_sess; static void SessSave();
+static int g_saves;
 #define LQ_BEGIN
 #include "queue_extract.inc"
 
+static void SessSave() { ++g_saves; }
 static int fails = 0, checks = 0;
 #define CHECK(c) do { ++checks; if (!(c)) { ++fails; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 static void reset() {
     g_accN = 0; memset(g_acc, 0, sizeof g_acc); g_perBatch = 4; g_delay = 5; g_clientMb = 300;
     g_lqOn = false; g_timer = false; g_toasts = 0; g_launchedN = 0; g_running = 0; g_modelRam = false; g_availMb = 4000; g_failIdx = -1; g_lastToast[0] = 0;
-    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0; g_launchMode = 0; g_maxOpen = 0; g_lqHold = false; g_lqHaveLast = false; memset(g_dupAt, 0, sizeof g_dupAt); g_dupReads = g_pendCalls = 0; g_noDup = true; g_nameMode = 0; memset(g_lqTag, 0, sizeof g_lqTag);
+    g_lqLimit = false; g_lqBlocked = false; g_lqN = g_lqPos = 0; g_rsN = 0; g_rsLimit = false; g_now = 100000; g_minGfx = false; g_gfxCalls = 0; g_gfxFail = false; g_trkCalls = 0; g_hlN = 0; g_hcSub = 0; g_launchMode = 0; g_maxOpen = 0; g_lqHold = false; g_lqHaveLast = false; g_sess = 0; g_rsN = 0; g_requeueFront = false; g_saves = 0; memset(g_dupAt, 0, sizeof g_dupAt); g_dupReads = g_pendCalls = 0; g_noDup = true; g_nameMode = 0; memset(g_lqTag, 0, sizeof g_lqTag);
     for (int i = 0; i < 40; ++i) { wchar_t f[16]; swprintf(f, 16, L"a%02d.bat", i); CopyStr(g_acc[g_accN].login, L"u", LA_LOGIN_LEN); CopyStr(g_acc[g_accN].file, f, LA_FILE_LEN); ++g_accN; }
 }
 // прогон: каждую секунду таймер вызывает LaunchStep; окно закрывается через hold с после запуска; возвращает макс. число открытых
@@ -714,6 +718,41 @@ int main() {
     CHECK(g_lqN == 1 && wcscmp(g_lastToast, L"Уже запущен, пропущен: u05") == 0); LaunchStop(false);
     reset(); lg(); g_availMb = 9000; LaunchStart(idx, 3, false); g_dupAt[5] = true; LaunchOne(5); CHECK(wcsstr(g_lastToast, L"уже идёт") != NULL); LaunchStop(false);
     reset(); lg(); g_availMb = 9000; g_failIdx = 0; LaunchOne(0); CHECK(g_pendCalls == 0);                  // неудачный запуск не помечается
+    // 18. закрытие без отметки (F10): возврат аккаунта в очередь умного запуска
+    reset(); CHECK(SessRequeue(3) == 0 && !g_lqOn);                                         // умного запуска нет
+    reset(); g_availMb = 9000; g_sess = 1; g_delay = 1; LaunchStart(idx, 3, true, 2);       // идёт: одно окно запущено, 1 и 2 ждут
+    CHECK(g_lqPos == 1 && g_lqN == 3);
+    CHECK(SessRequeue(7) == 1 && g_lqN == 4 && g_lq[3] == 7 && g_lqTag[3] == 0);            // в конец
+    CHECK(SessRequeue(7) == 2 && SessRequeue(2) == 2 && g_lqN == 4);                        // уже стоит
+    g_requeueFront = true; CHECK(SessRequeue(9) == 1 && g_lqN == 5 && g_lq[1] == 9 && g_lq[2] == 1 && g_lq[4] == 7);   // в начало
+    CHECK(SessRequeue(0) == 1 && g_lq[1] == 0);                                              // уже запущенный может вернуться
+    CHECK(SessRequeue(-1) == 2 && SessRequeue(99) == 2); LaunchStop(false);
+    reset(); g_availMb = 9000; g_sess = 1; g_delay = 1; LaunchStart(idx, 1, true, 2);       // всё запущено, очередь кончилась
+    CHECK(!g_lqOn && g_launchedN == 1);
+    g_now += 5000; CHECK(SessRequeue(0) == 1 && g_lqOn && g_timer && g_lqN == 1 && g_lqPos == 0 && g_lqLimit && !g_lqBlocked && !g_lqHold);
+    g_now += 1000; LaunchStep(); CHECK(g_launchedN == 2 && g_launched[1] == 0 && !g_lqOn);
+    reset(); g_availMb = 9000; g_sess = 1; g_delay = 10; g_minGfx = true; LaunchStart(idx, 1, true, 2); int gc = g_gfxCalls;
+    g_now += 2000; SessRequeue(0); CHECK(g_gfxCalls == gc + 1 && (int)(g_lqNextAt - g_now) == 8000);           // интервал от последнего запуска соблюдается
+    LaunchStop(false); g_minGfx = false;
+    reset(); g_sess = 2; g_rsN = 2; g_rs[0] = 4; g_rs[1] = 5; g_saves = 0;                  // пауза: возврат в запомненный остаток
+    CHECK(SessRequeue(8) == 1 && g_rsN == 3 && g_rs[2] == 8 && g_saves == 1);
+    g_requeueFront = true; CHECK(SessRequeue(9) == 1 && g_rsN == 4 && g_rs[0] == 9 && g_rs[1] == 4 && g_rs[3] == 8 && g_saves == 2);
+    CHECK(SessRequeue(4) == 2 && g_rsN == 4 && g_saves == 2);
+    g_rsN = 0; CHECK(SessRequeue(1) == 0);                                                   // пауза без остатка — сессии уже нет
+    reset(); g_sess = 2; g_rsN = MAX_ACC; CHECK(SessRequeue(1) == 2 && g_rsN == MAX_ACC);    // нет места
+    { int l2[MAX_ACC], n2 = 0; CHECK(ListReturn(l2, &n2, 3, false) && ListReturn(l2, &n2, 5, true) && n2 == 2 && l2[0] == 5 && l2[1] == 3);
+      CHECK(!ListReturn(l2, &n2, 3, true) && !ListReturn(l2, &n2, -1, true) && !ListReturn(l2, &n2, 99, false) && n2 == 2); }
+    reset(); g_lqOn = true; g_lqN = MAX_ACC; g_lqPos = 30;                                    // очередь заполнена запущенными: сжимается
+    for (int i = 0; i < MAX_ACC; ++i) { g_lq[i] = i % 40; g_lqTag[i] = (unsigned char)(i % 3); }
+    CHECK(QReturn(25, false) && g_lqPos == 0 && g_lqN == 35 && g_lq[0] == 30 && g_lq[34] == 25 && g_lqTag[0] == 0 && g_lqTag[1] == 1);
+    g_lqOn = false;
+    reset(); g_lqN = 3; g_lqPos = 0; g_lq[0] = 1; g_lq[1] = 2; g_lq[2] = 3; g_lqTag[0] = 5; g_lqTag[1] = 5; g_lqTag[2] = 6;   // метки пачек едут вместе с окнами
+    CHECK(QReturn(9, true) && g_lqN == 4 && g_lq[0] == 9 && g_lq[1] == 1 && g_lq[3] == 3 && g_lqTag[0] == 0 && g_lqTag[1] == 5 && g_lqTag[2] == 5 && g_lqTag[3] == 6);
+    // клавиша F10: новое нажатие, автоповтор, отпускание
+    { Key2 k; k.down = false; k.ours = false; k.last = 0;
+      CHECK(Key2Down(k, 1000)); k.ours = true; CHECK(!Key2Down(k, 1100) && !Key2Down(k, 2000));
+      CHECK(Key2Up(k) && !k.down && !k.ours && Key2Down(k, 2100));
+      CHECK(!Key2Up(k) && Key2Down(k, 5000) && Key2Down(k, 6500) && !Key2Down(k, 7000)); }       // потерянное отпускание: через 1,5 с — новое нажатие
     printf("checks=%d fails=%d\n", checks, fails);
     return fails ? 1 : 0;
 }

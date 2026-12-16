@@ -128,8 +128,18 @@ int main() {
       mk(w[1], T1 + 3600, HE_MARK, 1, 0, 0, FA, L"a"); HistStat(w, 2, FA, 0, &st);
       HistFmtRow(o2, 200, w, st, false, T1); CHECK(eqw(o2, L"—\tне появилось 14:00\tснята 15:00"));
       HistFmtRow(o2, 200, w, st, true, T1); CHECK(eqw(o2, L"—\tне появилось 14:00\tпроработан")); }
+    // ---- закрыто без отметки (F10) ----
+    { HEv w[3];
+      mk(w[0], T1, HE_WIN, 0, 1, 0, FA, L"a"); mk(w[1], T1 + 60, HE_KILL, 3, 1, 0, FA, L"a");
+      HistStat(w, 2, FA, 0, &st); CHECK(st.win == 0 && st.close == 1 && st.mark == -1);
+      HistFmtRow(o2, 200, w, st, false, T1); CHECK(eqw(o2, L"запуск 14:00\tF10 14:01\tне отмечен"));
+      HistFmtEvent(o, 200, w[1]); CHECK(eqw(o, L"03.12 14:01:00\tЗакрыто без отметки\ta\tпачка 1"));
+      HSum z = { 0, 0, 0, 0, 0, 0, 0 }; HistSumAdd(&z, w, st);
+      CHECK(z.run == 1 && z.nomark == 1 && z.f12 == 0 && z.all == 0);
+      HistFmtSum(o2, 200, z); CHECK(eqw(o2, L"Запущено: 1, убито по F12: 0, пропало: 0, без отметки: 1"));
+      mk(w[2], T1 + 120, HE_WIN, 0, 1, 0, FA, L"a"); HistStat(w, 3, FA, 0, &st); CHECK(st.close == -1 && st.starts == 2); }   // новый запуск сбрасывает закрытие
     // ---- итог по аккаунтам ----
-    { HSum u = { 0, 0, 0, 0, 0, 0 }; HEv w[6];
+    { HSum u = { 0, 0, 0, 0, 0, 0, 0 }; HEv w[6];
       mk(w[0], T1, HE_WIN, 0, 0, 0, FA, L"a"); mk(w[1], T1, HE_WIN, 1, 0, 0, FA, L"a"); mk(w[2], T1, HE_KILL, 0, 0, 0, FA, L"a");
       mk(w[3], T1, HE_KILL, 2, 0, 1, 0, L""); mk(w[4], T1, HE_GONE, 0, 0, 0, FA, L"a"); mk(w[5], T1, HE_GONE, 1, 0, 0, FA, L"a");
       HStat a = { 0, 2, -1, 1 }; HistSumAdd(&u, w, a);
