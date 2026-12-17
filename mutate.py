@@ -616,6 +616,20 @@ SUITES['queue'] = [
 ('    k.down = true;\n    k.last = now;\n    return fresh;', '    k.down = true;\n    k.last = now;\n    return true;'),
 ('    k.ours = false;\n    return ours;', '    return ours;'),
 ('    const bool ours = k.ours;\n    k.down = false;', '    const bool ours = k.ours;\n    k.down = true;'),
+# --- пропавшие окна возвращаются в очередь
+('for (int i = 0; i < g_rcN; ++i) if (!g_rc[i].login[0]) return true;', '(void)0;'),
+('back[g_requeueFront ? k : n - 1 - k]', 'back[k]'),
+('back[g_requeueFront ? k : n - 1 - k]', 'back[n - 1 - k]'),
+('if (i < 0 || !InBatch(g_acc[i]) || (g_marksOn && AccDone(i))) continue;', 'if (i < 0 || (g_marksOn && AccDone(i))) continue;'),
+('if (i < 0 || !InBatch(g_acc[i]) || (g_marksOn && AccDone(i))) continue;', 'if (i < 0 || !InBatch(g_acc[i])) continue;'),
+('if (i < 0 || !InBatch(g_acc[i]) || (g_marksOn && AccDone(i))) continue;', 'if (i < 0 || !InBatch(g_acc[i]) || AccDone(i)) continue;'),
+('if (SessRequeue(i) == 1) got[m++] = i;', 'got[m++] = i;'),
+('    if (!m) return;\n    wchar_t msg[400];', '    wchar_t msg[400];'),
+('PendDrop(lg);                                   // вылет', '(void)0;                                   // вылет'),
+('                back[nb++] = AccByFile(f);\n', '\n'),
+('if (!TrkUnknownRunning()) back[nb++]', 'back[nb++]'),
+('if (!TrkUnknownRunning()) back[nb++]', 'if (0) back[nb++]'),
+('TrkReturn(back, nb);', '(void)0;'),
 ]
 SUITES['next'] = [
 

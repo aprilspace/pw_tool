@@ -135,7 +135,7 @@ static const wchar_t* const PROTECTED_EXE[] = {
 #define IDC_EXHINT   139      // серое пояснение под ней
 #define IDC_NODUP    670      // галочка «Не запускать уже запущенный аккаунт»
 #define IDC_NDHINT   671      // серое пояснение под ней
-#define IDC_REQ      672      // кнопка «Закрытые по F10: в начало / в конец очереди»
+#define IDC_REQ      672      // кнопка «Вылеты и F10: в начало / в конец очереди»
 #define IDC_RQHINT   673      // серое пояснение под ней
 #define IDC_NMODE    146      // кнопка «Подпись в трее: …» в настройках
 #define IDC_GFXT     148      // кнопка «Шаблоны графики...» в настройках
@@ -6871,8 +6871,35 @@ static void TrkKilled(const wchar_t* login, bool noMark) {
     if (t >= 0) { TrkRemove(t); TrkClosed(f, GetTickCount()); }
 }
 
+// >>> GONE
+// Есть клиент, чей логин не прочитался: не появившееся окно может быть им, второй раз такой аккаунт не запускаем
+static bool TrkUnknownRunning() {
+    for (int i = 0; i < g_rcN; ++i) if (!g_rc[i].login[0]) return true;
+    return false;
+}
+
+// Окна пропали без F12/F10 (вылет, крестик, не появились): в умном запуске аккаунты возвращаются в очередь, без лимита.
+// back — номера записей в порядке убывания места в списке слежения (-1 — запись не найдена).
+static void TrkReturn(const int* back, int n) {
+    int got[MAX_ACC], m = 0;
+    for (int k = 0; k < n; ++k) {
+        const int i = back[g_requeueFront ? k : n - 1 - k];   // чтобы в очереди остался порядок запуска
+        if (i < 0 || !InBatch(g_acc[i]) || (g_marksOn && AccDone(i))) continue;
+        if (SessRequeue(i) == 1) got[m++] = i;
+    }
+    if (!m) return;
+    wchar_t msg[400];
+    msg[0] = 0;
+    Cat(msg, 400, L"Окно пропало: ");
+    ToastNames(msg + lstrlenW(msg), 400 - lstrlenW(msg), got, m, 56, 3);
+    Cat(msg, 400, g_requeueFront ? L"\nВозвращено в начало очереди" : L"\nВозвращено в конец очереди");
+    ShowToast(msg, 4000);
+    SessPlateRefresh();
+}
+
 static void TrkTick() {
     if (TrkRefreshRunning()) {
+        int back[MAX_ACC], nb = 0;
         DWORD now = GetTickCount();
         for (int t = g_trkN - 1; t >= 0; --t) {
             if (TrkRunning(g_trk[t].login)) { g_trk[t].st = 2; continue; }
@@ -6881,14 +6908,18 @@ static void TrkTick() {
                 CopyStr(f, g_trk[t].file, LA_FILE_LEN);
                 CopyStr(lg, g_trk[t].login, LA_LOGIN_LEN);
                 TrkRemove(t);
-                HistGone(0, lg, f);                             // только в историю: отметка «проработано» НЕ ставится
+                HistGone(0, lg, f);                             // отметка «проработано» НЕ ставится
+                PendDrop(lg);                                   // вылет в первые 20 с: запуск не считать дублем
+                back[nb++] = AccByFile(f);
                 if (g_sess != 2) { g_refT = now; g_refOk = true; g_refFresh = true; }   // странный интервал в прогноз не берём
             } else if ((DWORD)(now - g_trk[t].t) > 120000u) {   // окно так и не появилось (сбой запуска или логин не определился)
                 LogMsg("track: window not seen within 2 min, not marked");
                 HistGone(1, g_trk[t].login, g_trk[t].file);
+                if (!TrkUnknownRunning()) back[nb++] = AccByFile(g_trk[t].file);
                 TrkRemove(t);
             }
         }
+        TrkReturn(back, nb);                                    // до проверки «умный запуск завершён»
     }
     if (g_sess == 2 && g_rsN == 0) { g_sess = 0; SessSave(); }
     if (g_sess == 1 && !g_lqOn && g_rsN == 0 && g_trkN == 0) {
@@ -6900,6 +6931,7 @@ static void TrkTick() {
     }
     if (g_trkN == 0 && g_sess != 1) KillTimer(g_hwnd, TIMER_TRK);
 }
+// <<< GONE
 
 // Суточный сброс отметок. Проверяется при старте, раз в 30 с (вместе с обрезкой памяти) и при показе меню: если программа
 // не работала в назначенное время, сброс выполнится сразу при первой проверке. Отдельного таймера нет.
@@ -8713,7 +8745,7 @@ static void NmRefresh(HWND d, const DarkCtx* c) {
 }
 
 static const wchar_t* RequeueLabel(int front) {
-    return front ? L"Закрытые по F10: в начало очереди" : L"Закрытые по F10: в конец очереди";
+    return front ? L"Вылеты и F10: в начало очереди" : L"Вылеты и F10: в конец очереди";
 }
 
 static const wchar_t* AutostartLabel() {
@@ -8945,7 +8977,7 @@ static void OpenSettings(HWND owner) {
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 180, 252, 48, IDC_AFFN, 0x0082, AFF_WARN);
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 236, 232, 252, 15, IDC_REQ, 0x0080, L"");        // текст ставит RequeueLabel
     PutItem(p, buf, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 236, 250, 252, 19, IDC_RQHINT, 0x0082,
-            L"Умный запуск: F10 закрывает окно игры без отметки «проработано» и возвращает аккаунт в очередь.");
+            L"Умный запуск: всё, что закрыто не по F12 (F10, вылет, крестик), без отметки возвращается в очередь.");
     PutItem(p, buf, BTN | WS_GROUP | (dk ? BS_OWNERDRAW : BS_DEFPUSHBUTTON), 380, 272, 52, 15, IDOK, 0x0080, L"Сохранить");
     PutItem(p, buf, BTN | (dk ? BS_OWNERDRAW : 0), 436, 272, 52, 15, IDCANCEL, 0x0080, L"Отмена");
     SetForegroundWindow(owner);

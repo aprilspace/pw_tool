@@ -410,7 +410,66 @@ static void test_dup_logic() {
     PendClear();
 }
 
+// ---- окна, пропавшие без F12: настоящий TrkReturn/TrkTick из main.cpp ----
+struct Trk { wchar_t file[LA_FILE_LEN]; wchar_t login[LA_LOGIN_LEN]; DWORD t; unsigned char st; };
+static Trk g_trk[MAX_ACC]; static int g_trkN;
+struct RunC { DWORD pid; wchar_t login[LA_LOGIN_LEN]; };
+static RunC g_rc[MAX_CLIENTS]; static int g_rcN;
+static DWORD g_refT; static bool g_refOk, g_refFresh, g_marksOn = true, g_snapOk = true;
+static int g_gone[2], g_plates, g_kills;
+#define TIMER_TRK 7
+#define HE_END_T 0
+static bool TrkRefreshRunning() { return g_snapOk; }
+static bool TrkRunning(const wchar_t* l) { for (int i = 0; i < g_rcN; ++i) if (CmpNoCase(g_rc[i].login, l) == 0) return true; return false; }
+static void TrkRemove(int t) { for (int j = t; j < g_trkN - 1; ++j) g_trk[j] = g_trk[j + 1]; --g_trkN; }
+static void HistGone(int sub, const wchar_t*, const wchar_t*) { ++g_gone[sub]; }
+static void LogMsg(const char*) {}
+static void SessPlateRefresh() { ++g_plates; }
+#include "gone_extract.inc"
+static void gone_reset() {
+    reset(); PendClear(); DoneClear(); g_trkN = g_rcN = 0; g_marksOn = true; g_snapOk = true; g_gone[0] = g_gone[1] = g_plates = 0;
+    for (int i = 0; i < 40; ++i) { wchar_t l[16]; swprintf(l, 16, L"u%02d", i); CopyStr(g_acc[i].login, l, LA_LOGIN_LEN); }
+    g_availMb = 9000; g_delay = 1; g_sess = 1;
+}
+static void track(int i, int st) { CopyStr(g_trk[g_trkN].file, g_acc[i].file, LA_FILE_LEN); CopyStr(g_trk[g_trkN].login, g_acc[i].login, LA_LOGIN_LEN); g_trk[g_trkN].t = g_now; g_trk[g_trkN].st = (unsigned char)st; ++g_trkN; }
+static void test_gone() {
+    // вылет после конца очереди: очередь поднимается, сессия не завершается, защита 20 с снята
+    gone_reset(); track(0, 2); PendAdd(L"u00", g_now);
+    TrkTick();
+    CHECK(g_sess == 1 && g_lqOn && g_lqN == 1 && g_lq[0] == 0 && g_trkN == 0 && g_gone[0] == 1 && !PendHas(L"u00", g_now));
+    CHECK(g_plates == 1 && wcsstr(g_lastToast, L"Окно пропало: u00\nВозвращено в конец очереди"));
+    // без лимита: пять раз подряд
+    for (int k = 0; k < 5; ++k) { LaunchStop(false); track(0, 2); TrkTick(); CHECK(g_lqOn && g_lq[0] == 0); }
+    // живое окно не трогаем
+    gone_reset(); track(0, 2); CopyStr(g_rc[0].login, L"u00", LA_LOGIN_LEN); g_rcN = 1; TrkTick(); CHECK(g_trkN == 1 && !g_lqOn && g_gone[0] == 0);
+    // список процессов не получен: ничего не делаем
+    gone_reset(); track(0, 2); g_snapOk = false; TrkTick(); CHECK(g_trkN == 1 && !g_lqOn);
+    // несколько сразу: порядок запуска сохраняется, в конец и в начало
+    for (int front = 0; front < 2; ++front) {
+        gone_reset(); g_requeueFront = front != 0; g_lqOn = true; g_lqN = 1; g_lqPos = 0; g_lq[0] = 9; g_lqTag[0] = 0;
+        track(1, 2); track(2, 2); TrkTick();
+        CHECK(g_lqN == 3 && g_lq[front ? 0 : 1] == 1 && g_lq[front ? 1 : 2] == 2 && g_lq[front ? 2 : 0] == 9);
+        CHECK(wcsstr(g_lastToast, front ? L"в начало" : L"в конец"));
+    }
+    // отмеченный и отдельный не возвращаются; без отметок — отмеченный возвращается
+    gone_reset(); DoneAdd(g_acc[1].file); g_acc[2].single = 1; track(1, 2); track(2, 2); TrkTick(); CHECK(!g_lqOn && g_sess == 0 && wcsstr(g_lastToast, L"завершён"));
+    gone_reset(); DoneAdd(g_acc[1].file); g_marksOn = false; track(1, 2); TrkTick(); CHECK(g_lqOn && g_lq[0] == 1);
+    // записи уже нет в списке
+    gone_reset(); track(0, 2); CopyStr(g_trk[0].file, L"zz.bat", LA_FILE_LEN); TrkTick(); CHECK(!g_lqOn && g_trkN == 0);
+    // без умного запуска очередь не появляется
+    gone_reset(); g_sess = 0; track(0, 2); TrkTick(); CHECK(!g_lqOn && g_plates == 0 && g_gone[0] == 1);
+    // пауза: в запомненный остаток
+    gone_reset(); g_sess = 2; g_rsN = 1; g_rs[0] = 5; track(0, 2); TrkTick(); CHECK(!g_lqOn && g_rsN == 2 && g_rs[1] == 0);
+    // не появилось: до 2 минут ждём, потом возвращаем
+    gone_reset(); track(0, 1); g_now += 120000; TrkTick(); CHECK(g_trkN == 1 && !g_lqOn);
+    g_now += 1; TrkTick(); CHECK(g_trkN == 0 && g_gone[1] == 1 && g_lqOn && g_lq[0] == 0);
+    // есть клиент с нечитаемым логином: не запускаем повторно
+    gone_reset(); track(0, 1); g_rc[0].login[0] = 0; g_rcN = 1; g_now += 120001; TrkTick(); CHECK(g_trkN == 0 && g_gone[1] == 1 && !g_lqOn);
+    g_marksOn = true;
+}
+
 int main() {
+    test_gone();
     test_dup_logic();
     gfx::test();
     ed::test();

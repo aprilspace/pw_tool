@@ -134,6 +134,7 @@ if k == "queue":
     w("ini_extract.inc", cut("// >>> INI", "// <<< INI"))
     w("tpl_extract.inc", cut("static const char INI_MIN[]", "// ---------- мелкие помощники"))
     w("dup_extract.inc", cut("// >>> DUP", "// <<< DUP"))
+    w("gone_extract.inc", cut("// >>> GONE", "// <<< GONE"))
     w("seen_extract.inc", cut("// >>> SEEN", "// <<< SEEN"))
     w("key2_extract.inc", cut("// >>> KEY2", "// <<< KEY2"))
     w("queue_extract.inc", cut("static DWORD g_lqNextAt, g_lqLast;", "// ---------- подбор числа окон и задержки ----------"))
